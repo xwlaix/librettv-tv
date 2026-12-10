@@ -17,4 +17,7 @@
     <string name="loading">正在加载…</string>
     <string name="empty">没有结果，换个片名或启用更多源</string>
     <string name="back">返回</string>
+    <string name="retry">重试</string>
+    <string name="switch_line">换线路</string>
+    <string name="switch_source">换源</string>
 </resources>

@@ -1,12 +1,13 @@
 package com.gathin.librettv;
 
+import android.app.Dialog;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Typeface;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.text.TextUtils;
+import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -14,8 +15,9 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
-import android.widget.ProgressBar;
+import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
@@ -24,33 +26,44 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Home screen: the collector list on the left, the results on the right. */
 public class MainActivity extends AppCompatActivity {
 
     private static final int MAX_RESULTS = 150;
     private static final int MAX_BROWSE = 600;
+    private static final int DOUBAN_PAGE_SIZE = 20;
     /** How many collectors are asked for their categories before giving up on auto detection. */
     private static final int CATEGORY_PROBES = 8;
+    private static final Pattern YEAR_4 = Pattern.compile("^\\d{4}$");
 
     /** What the right hand panel shows. */
-    private enum Panel { SHELF, CATEGORIES, CATEGORY_VIDEOS, HISTORY }
+    private enum Panel { DOUBAN, LIVE, SHELF, CATEGORIES, CATEGORY_VIDEOS, HISTORY }
 
     private static final int BROWSE_SEARCH = 0;
     private static final int BROWSE_CATEGORY = 1;
 
-    private final ExecutorService pool = Executors.newFixedThreadPool(6);
-    private final Handler main = new Handler(Looper.getMainLooper());
     private final LinkedHashMap<String, Api.Movie> found = new LinkedHashMap<>();
-    private final LinkedHashMap<String, Api.Page> cache = new LinkedHashMap<>();
+    private final Map<String, Api.Page> cache = Collections.synchronizedMap(
+            new LinkedHashMap<String, Api.Page>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Api.Page> eldest) {
+                    return size() > 300;
+                }
+            });
     private final Map<String, List<Api.Category>> classCache = new HashMap<>();
     private final Map<String, History.Entry> historyIndex = new HashMap<>();
+    private final Map<DoubanApi.Tab, List<DoubanApi.Item>> doubanCache = new HashMap<>();
+    private final Map<DoubanApi.Tab, Boolean> doubanHasMoreMap = new HashMap<>();
+    private final Map<String, List<LiveSources.Channel>> liveCache = new HashMap<>();
     private final List<String> resolvingSources = new ArrayList<>();
     private final List<Api.Movie> browsed = new ArrayList<>();
 
@@ -58,20 +71,42 @@ public class MainActivity extends AppCompatActivity {
     private PosterAdapter posterAdapter;
     private CategoryAdapter categoryAdapter;
     private HistoryAdapter historyAdapter;
+    private DoubanAdapter doubanAdapter;
+    private LiveChannelAdapter liveAdapter;
     private EditText search;
     private TextView status;
     private TextView sourceCount;
     private RecyclerView results;
+    private RecyclerView sourceList;
     private GridLayoutManager grid;
     private Button moreBtn;
     private Button clearBtn;
+    private Button sourcesBtn;
+    private View topBar;
+    private View tabBarScroll;
+    private LinearLayout tabBar;
+    private View dim;
+    private View drawer;
+    private boolean drawerOpen;
     private String query = "";
     private int generation = 0;
     private int categoryGeneration = 0;
+    private int doubanGeneration = 0;
+    private int liveGeneration = 0;
     private boolean initialFocusDone = false;
+    private boolean initialLoaded = false;
+    private String lastSourceSignature = "";
     private boolean imeOpen = false;
     private boolean loadingMore = false;
+    private boolean doubanLoading = false;
+    private boolean openedFromDouban = false;
+    private boolean loginShowing = false;
+    /** One line about the LibreTV instance, shown under the collector count. */
+    private String instanceNote = "";
     private InputMethodManager imm;
+
+    private LanHelperServer lanServer;
+    private Dialog scanDialog;
 
     /** The collector the right-hand panel is narrowed down to; null means all enabled ones. */
     private Sources.Source selected;
@@ -79,7 +114,11 @@ public class MainActivity extends AppCompatActivity {
     private int browsePageCount = 1;
     private int browseTotal = 0;
 
-    private Panel panel = Panel.SHELF;
+    private Panel panel = Panel.DOUBAN;
+    private DoubanApi.Tab doubanTab = DoubanApi.Tab.TV;
+    private int liveSourceIndex = 0;
+    private String liveGroup = "全部";
+    private List<LiveSources.Channel> liveChannels = new ArrayList<>();
     /** The collector whose categories are shown; also the one the last shelf came from. */
     private Sources.Source categorySource;
     /** The top level category whose sub categories are on screen, if any. */
@@ -95,59 +134,300 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
         imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
 
+        // The collector list comes from the LibreTV instance; until the first sync answers, the
+        // list cached by the last one (or the built-in one) is what the screen shows.
+        AppInit.ensure(this);
+        Prefs.sync(this);
+        Server.setListener(new Server.Listener() {
+            @Override
+            public void onAuthNeeded() {
+                AppExecutors.postMain(() -> promptLogin());
+            }
+
+            @Override
+            public void onNoPassword() {
+                AppExecutors.postMain(() -> status.setText("实例没有设置 PASSWORD：数据接口全部返回 503，请在 NAS 容器里补上密码"));
+            }
+        });
+
         search = findViewById(R.id.search);
         status = findViewById(R.id.status);
         sourceCount = findViewById(R.id.source_count);
         results = findViewById(R.id.results);
         moreBtn = findViewById(R.id.more_btn);
         clearBtn = findViewById(R.id.clear_btn);
+        sourcesBtn = findViewById(R.id.sources_btn);
+        topBar = findViewById(R.id.top_bar);
+        tabBarScroll = findViewById(R.id.tab_bar_scroll);
+        tabBar = findViewById(R.id.tab_bar);
+        dim = findViewById(R.id.dim);
+        drawer = findViewById(R.id.drawer);
 
-        sourceAdapter = new SourceAdapter(this, new SourceAdapter.OnToggle() {
+        sourceAdapter = new SourceAdapter(this, new SourceAdapter.Callbacks() {
+            @Override
+            public boolean isDoubanActive() {
+                return panel == Panel.DOUBAN;
+            }
+
+            @Override
+            public boolean isLiveActive() {
+                return panel == Panel.LIVE;
+            }
+
+            @Override
+            public boolean isHistoryActive() {
+                return panel == Panel.HISTORY;
+            }
+
+            @Override
+            public boolean isCategoriesActive() {
+                return panel == Panel.CATEGORIES || panel == Panel.CATEGORY_VIDEOS;
+            }
+
+            @Override
+            public boolean isAllSourcesActive() {
+                return panel == Panel.SHELF && selected == null;
+            }
+
+            @Override
+            public boolean isSourceSelected(Sources.Source s) {
+                return panel == Panel.SHELF && selected == s;
+            }
+
             @Override
             public void onToggle(Sources.Source s, boolean on) {
                 updateSourceCount();
-                runSearch(query);
+                if (panel == Panel.SHELF) {
+                    runSearch(query);
+                }
             }
-        }, new SourceAdapter.OnSelect() {
+
             @Override
             public void onSelect(Sources.Source s) {
+                closeDrawer();
+                openedFromDouban = false;
                 selectSource(s);
             }
 
             @Override
+            public void onOpenDouban() {
+                closeDrawer();
+                openedFromDouban = false;
+                openDouban(true);
+            }
+
+            @Override
+            public void onOpenLive() {
+                closeDrawer();
+                openedFromDouban = false;
+                openLive();
+            }
+
+            @Override
             public void onOpenHistory() {
+                closeDrawer();
+                openedFromDouban = false;
                 openHistory();
             }
 
             @Override
             public void onOpenCategories() {
+                closeDrawer();
+                openedFromDouban = false;
                 openCategories();
             }
+
+            @Override
+            public void onOpenScanHelper() {
+                closeDrawer();
+                openScanHelper();
+            }
+
+            @Override
+            public void onSync() {
+                syncSources();
+            }
+
+            @Override
+            public void onSettings() {
+                openSettings();
+            }
+
+            @Override
+            public void onCloseDrawer() {
+                closeDrawer();
+            }
         });
-        RecyclerView sourceList = findViewById(R.id.sources);
+        sourceList = findViewById(R.id.sources);
         sourceList.setLayoutManager(new LinearLayoutManager(this));
         sourceList.setAdapter(sourceAdapter);
         sourceAdapter.attach(sourceList);
 
-        posterAdapter = new PosterAdapter(this);
-        categoryAdapter = new CategoryAdapter(this);
-        historyAdapter = new HistoryAdapter(this);
+        sourcesBtn.setOnClickListener(v -> toggleDrawer());
+        dim.setOnClickListener(v -> closeDrawer());
+
+        posterAdapter = new PosterAdapter(new PosterAdapter.Host() {
+            @Override
+            public History.Entry getHistoryEntry(String key) {
+                return historyIndex.get(key);
+            }
+
+            @Override
+            public void onOpenDetail(Api.Movie movie) {
+                openDetail(movie);
+            }
+
+            @Override
+            public int gridUpTarget() {
+                return MainActivity.this.gridUpTarget();
+            }
+
+            @Override
+            public boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event) {
+                return handleGridRightEdgeKey(holder, itemCount, keyCode, event);
+            }
+        });
+        categoryAdapter = new CategoryAdapter(new CategoryAdapter.Host() {
+            @Override
+            public int childrenCount(Api.Category category) {
+                return childrenOf(category).size();
+            }
+
+            @Override
+            public void onOpenCategory(Api.Category category) {
+                openCategory(category);
+            }
+
+            @Override
+            public int gridUpTarget() {
+                return MainActivity.this.gridUpTarget();
+            }
+
+            @Override
+            public boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event) {
+                return handleGridRightEdgeKey(holder, itemCount, keyCode, event);
+            }
+        });
+        historyAdapter = new HistoryAdapter(new HistoryAdapter.Host() {
+            @Override
+            public void onResumeHistory(History.Entry entry) {
+                resume(entry);
+            }
+
+            @Override
+            public int gridUpTarget() {
+                return MainActivity.this.gridUpTarget();
+            }
+
+            @Override
+            public boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event) {
+                return handleGridRightEdgeKey(holder, itemCount, keyCode, event);
+            }
+        });
+        doubanAdapter = new DoubanAdapter(new DoubanAdapter.Host() {
+            @Override
+            public void onOpenDoubanItem(DoubanApi.Item item) {
+                if (item == null || TextUtils.isEmpty(item.title)) {
+                    return;
+                }
+                openedFromDouban = true;
+                search.setText(item.title);
+                selected = null;
+                openShelf();
+                runSearch(item.title);
+            }
+
+            @Override
+            public int gridUpTarget() {
+                return MainActivity.this.gridUpTarget();
+            }
+
+            @Override
+            public boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event) {
+                return handleGridRightEdgeKey(holder, itemCount, keyCode, event);
+            }
+        });
+        liveAdapter = new LiveChannelAdapter(new LiveChannelAdapter.Host() {
+            @Override
+            public boolean isLiveFavorite(String url) {
+                return Prefs.isLiveFavorite(MainActivity.this, url);
+            }
+
+            @Override
+            public void onToggleFavorite(LiveSources.Channel channel) {
+                if (channel == null) {
+                    return;
+                }
+                boolean now = Prefs.toggleLiveFavorite(MainActivity.this, channel.url);
+                status.setText((now ? "已收藏：" : "已取消收藏：") + channel.name);
+                if ("★ 收藏".equals(liveGroup)) {
+                    applyLiveFilter();
+                }
+            }
+
+            @Override
+            public void onPlayChannel(List<LiveSources.Channel> visibleItems, int position) {
+                startActivity(MovieExtras.playLiveIntent(MainActivity.this, visibleItems, position));
+            }
+
+            @Override
+            public int gridUpTarget() {
+                return MainActivity.this.gridUpTarget();
+            }
+
+            @Override
+            public boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event) {
+                return handleGridRightEdgeKey(holder, itemCount, keyCode, event);
+            }
+        });
         grid = new GridLayoutManager(this, 3);
         results.setLayoutManager(grid);
-        results.setAdapter(posterAdapter);
-        results.post(() -> {
-            int avail = results.getWidth() / dp(180);
-            grid.setSpanCount(Math.max(3, avail));
+        results.setAdapter(doubanAdapter);
+        // The column count follows the width, including after a rotation: the first layout pass
+        // can still be the one from before the screen turned.
+        results.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft) {
+                updateGridSpanCount();
+            }
+        });
+        results.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrolled(@NonNull RecyclerView recyclerView, int dx, int dy) {
+                if (dy <= 0) {
+                    return;
+                }
+                int total = grid.getItemCount();
+                int lastVisible = grid.findLastVisibleItemPosition();
+                int span = Math.max(1, grid.getSpanCount());
+                if (total <= 0 || lastVisible < total - span * 2) {
+                    return;
+                }
+                if (panel == Panel.DOUBAN) {
+                    if (!doubanLoading && Boolean.TRUE.equals(doubanHasMoreMap.get(doubanTab))) {
+                        loadDouban(doubanTab, false, true);
+                    }
+                    return;
+                }
+                if (loadingMore || browseSource == null) {
+                    return;
+                }
+                boolean pagingMode = panel == Panel.CATEGORY_VIDEOS || (panel == Panel.SHELF && selected != null);
+                if (pagingMode && browsePage < browsePageCount) {
+                    loadMore();
+                }
+            }
         });
 
         Button searchBtn = findViewById(R.id.search_btn);
         searchBtn.setOnClickListener(v -> {
+            openedFromDouban = false;
             openShelf();
             runSearch(search.getText().toString());
             hideIme();
         });
         search.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                openedFromDouban = false;
                 openShelf();
                 runSearch(search.getText().toString());
                 hideIme();
@@ -156,10 +436,19 @@ public class MainActivity extends AppCompatActivity {
             }
             return false;
         });
+        search.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) {
+                imeOpen = false;
+            }
+        });
         // A focused EditText swallows DPAD_DOWN for cursor movement and relies on the ROM to raise
         // the IME on OK, so both are handled explicitly for a remote-driven screen.
         search.setOnKeyListener((v, keyCode, event) -> {
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_BACK) {
+                    imeOpen = false;
+                    return false;
+                }
                 if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                     // focusSearch only resolves the target, it does not move the focus.
                     View next = search.focusSearch(View.FOCUS_DOWN);
@@ -169,17 +458,18 @@ public class MainActivity extends AppCompatActivity {
                     return true;
                 }
                 if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                    // While the IME is up the arrows belong to the cursor, otherwise an empty
-                    // field would eat them and the D-pad could never leave the search box.
-                    if (imeOpen) {
+                    // While the IME is up the arrows belong to the cursor unless it is already at the edge.
+                    boolean atEdge = keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                            ? search.getSelectionStart() <= 0
+                            : search.getSelectionEnd() >= search.length();
+                    if (imeOpen && !atEdge) {
                         return false;
                     }
+                    imeOpen = false;
                     int dir = keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? View.FOCUS_RIGHT : View.FOCUS_LEFT;
                     View next = search.focusSearch(dir);
                     if (next != null) {
                         next.requestFocus();
-                    } else if (dir == View.FOCUS_LEFT) {
-                        focusSourceList();
                     }
                     return true;
                 }
@@ -203,14 +493,18 @@ public class MainActivity extends AppCompatActivity {
             Prefs.setAll(this, true);
             sourceAdapter.refresh();
             updateSourceCount();
-            runSearch(query);
+            if (panel == Panel.SHELF) {
+                runSearch(query);
+            }
         });
         Button allOff = findViewById(R.id.all_off);
         allOff.setOnClickListener(v -> {
             Prefs.setAll(this, false);
             sourceAdapter.refresh();
             updateSourceCount();
-            runSearch(query);
+            if (panel == Panel.SHELF) {
+                runSearch(query);
+            }
         });
 
         updateSourceCount();
@@ -218,7 +512,9 @@ public class MainActivity extends AppCompatActivity {
         if (preset != null && !preset.isEmpty()) {
             search.setText(preset);
         }
-        runSearch(preset == null ? "" : preset);
+        query = preset == null ? "" : preset.trim();
+        lastSourceSignature = sourceSignature();
+        syncSources();
     }
 
     @Override
@@ -234,6 +530,7 @@ public class MainActivity extends AppCompatActivity {
         setIntent(intent);
         String q = intent.getStringExtra("q");
         if (q != null && !q.isEmpty()) {
+            openedFromDouban = false;
             search.setText(q);
             openShelf();
             runSearch(q);
@@ -243,11 +540,18 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        // The window hands initial focus to the first focusable view, which is the search field.
-        // Move it to the grid so the remote starts on content.
-        if (hasFocus && !initialFocusDone) {
+        // Initial focus moves to the grid once the first results are rendered.
+    }
+
+    /** Moves D-pad focus onto the grid once after startup if the user hasn't started typing or opened the drawer. */
+    private void focusGridIfInitial() {
+        if (initialFocusDone || drawerOpen || imeOpen) {
+            return;
+        }
+        View current = getCurrentFocus();
+        if (current == null || current == search) {
             initialFocusDone = true;
-            results.postDelayed(() -> focusGrid(), 1500);
+            focusGrid();
         }
     }
 
@@ -279,22 +583,111 @@ public class MainActivity extends AppCompatActivity {
 
     /** Puts the D-pad on the collector list, always at its first row. */
     private void focusSourceList() {
-        final RecyclerView list = findViewById(R.id.sources);
-        RecyclerView.ViewHolder vh = list.findViewHolderForAdapterPosition(0);
+        RecyclerView.ViewHolder vh = sourceList.findViewHolderForAdapterPosition(0);
         if (vh != null) {
             vh.itemView.requestFocus();
             return;
         }
-        list.scrollToPosition(0);
-        list.postDelayed(() -> {
-            RecyclerView.ViewHolder top = list.findViewHolderForAdapterPosition(0);
+        sourceList.scrollToPosition(0);
+        sourceList.postDelayed(() -> {
+            RecyclerView.ViewHolder top = sourceList.findViewHolderForAdapterPosition(0);
             if (top != null) {
                 top.itemView.requestFocus();
             }
         }, 150);
     }
 
-    /** While paging, up from the grid should land on the load-more or clear button. */
+    // ---------------------------------------------------------------- drawer
+
+    /** The collector list slides in over the shelf; the button in the top bar toggles it. */
+    private void toggleDrawer() {
+        if (drawerOpen) {
+            closeDrawer();
+        } else {
+            openDrawer();
+        }
+    }
+
+    void openDrawer() {
+        if (drawerOpen) {
+            focusSourceList();
+            return;
+        }
+        drawerOpen = true;
+        dim.setVisibility(View.VISIBLE);
+        drawer.setVisibility(View.VISIBLE);
+        setBehindFocusable(false);
+        sourceAdapter.refresh();
+        sourceList.post(() -> focusSourceList());
+    }
+
+    void closeDrawer() {
+        if (!drawerOpen) {
+            return;
+        }
+        drawerOpen = false;
+        dim.setVisibility(View.GONE);
+        drawer.setVisibility(View.GONE);
+        setBehindFocusable(true);
+        focusGrid();
+    }
+
+    private int calcPosterSpanCount() {
+        int w = results.getWidth();
+        return w > 0 ? Math.max(3, w / dp(180)) : 3;
+    }
+
+    private void updateGridSpanCount() {
+        if (grid == null) {
+            return;
+        }
+        grid.setSpanCount(panel == Panel.LIVE ? 1 : calcPosterSpanCount());
+    }
+
+    /** Opens the right-hand drawer only when DPAD_RIGHT is pressed on the rightmost column or last item. */
+    boolean handleGridRightEdgeKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            int span = Math.max(1, grid.getSpanCount());
+            int pos = holder.getBindingAdapterPosition();
+            boolean atRightEdge = pos != RecyclerView.NO_POSITION
+                    && ((pos + 1) % span == 0 || pos == itemCount - 1);
+            if (atRightEdge) {
+                openDrawer();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** While the drawer is up nothing behind it may take the D-pad. */
+    private void setBehindFocusable(boolean enabled) {
+        for (int i = 0; i < ((ViewGroup) topBar).getChildCount(); i++) {
+            View v = ((ViewGroup) topBar).getChildAt(i);
+            v.setFocusable(enabled);
+            if (v instanceof EditText) {
+                v.setFocusableInTouchMode(enabled && imeOpen);
+            }
+        }
+        if (tabBar != null) {
+            for (int i = 0; i < tabBar.getChildCount(); i++) {
+                tabBar.getChildAt(i).setFocusable(enabled);
+            }
+        }
+        results.setFocusable(enabled);
+        results.setDescendantFocusability(enabled
+                ? ViewGroup.FOCUS_AFTER_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_MENU) {
+            toggleDrawer();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    /** While paging, up from the grid should land on the tab bar, load-more or clear button. */
     private void updateGridFocusTarget() {
         int up = gridUpTarget();
         results.setNextFocusUpId(up);
@@ -304,6 +697,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     int gridUpTarget() {
+        if (tabBarScroll != null && tabBarScroll.getVisibility() == View.VISIBLE && tabBar != null) {
+            for (int i = 0; i < tabBar.getChildCount(); i++) {
+                View child = tabBar.getChildAt(i);
+                if (child.isSelected() && child.getId() != View.NO_ID) {
+                    return child.getId();
+                }
+            }
+            if (tabBar.getChildCount() > 0 && tabBar.getChildAt(0).getId() != View.NO_ID) {
+                return tabBar.getChildAt(0).getId();
+            }
+        }
         if (moreBtn.getVisibility() == View.VISIBLE) {
             return R.id.more_btn;
         }
@@ -336,22 +740,611 @@ public class MainActivity extends AppCompatActivity {
                 on++;
             }
         }
-        sourceCount.setText("已启用 " + on + " / " + Sources.ALL.size() + " 个采集站");
+        String text = "已启用 " + on + " / " + Sources.ALL.size() + " 个采集站";
+        if (!instanceNote.isEmpty()) {
+            text += "\n" + instanceNote;
+        }
+        sourceCount.setText(text);
+        sourcesBtn.setText("采集源 " + on + "/" + Sources.ALL.size());
+    }
+
+    // ---------------------------------------------------------------- instance
+
+    private String sourceSignature() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(Server.viaProxy()).append('|').append(Server.loggedIn());
+        for (Sources.Source s : Sources.ALL) {
+            sb.append('|').append(s.key).append(':').append(Prefs.isEnabled(this, s));
+        }
+        return sb.toString();
+    }
+
+    /** Pulls the collector list from the LibreTV instance and swaps it in. */
+    private void syncSources() {
+        status.setText("正在从实例同步数据源…");
+        AppExecutors.network().execute(() -> {
+            final Server.Sync r = Server.syncSources();
+            AppExecutors.postMain(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (!r.ok) {
+                    instanceNote = "实例不可用 · 沿用本地 " + Sources.ALL.size() + " 个源";
+                    updateSourceCount();
+                    status.setText("实例同步失败：" + r.message);
+                    if (!initialLoaded) {
+                        initialLoaded = true;
+                        startDefaultLanding();
+                    }
+                    return;
+                }
+                StringBuilder note = new StringBuilder();
+                if (r.sources.isEmpty()) {
+                    Sources.apply(null, false);
+                    Prefs.saveRemote(this, r.sources);
+                    note.append("实例未配置数据源 · 沿用内置 ").append(Sources.ALL.size()).append(" 个源");
+                } else {
+                    Sources.apply(r.sources, Server.mergeBuiltin());
+                    Prefs.saveRemote(this, r.sources);
+                    note.append("实例 ").append(r.sources.size()).append(" 个源");
+                    if (!r.listUrl.isEmpty()) {
+                        note.append(r.listUrl.startsWith("https://") ? "（外网清单）" : "（局域网清单）");
+                    } else if (r.fromSubscriptions > 0) {
+                        note.append("（订阅 ").append(r.fromSubscriptions).append("）");
+                    }
+                    if (r.subscriptionsFailed > 0) {
+                        note.append(" · ").append(r.subscriptionsFailed).append(" 个订阅读取失败");
+                    }
+                }
+                Prefs.saveRemoteLive(this, r.liveList);
+                Prefs.loadLiveSources(this);
+                liveCache.clear();
+                if (!LiveSources.ALL.isEmpty()) {
+                    note.append(" · 直播源 ").append(LiveSources.ALL.size()).append(" 个");
+                }
+                if (!r.version.isEmpty()) {
+                    note.append(" · v").append(r.version);
+                }
+                if (!r.passwordRequired) {
+                    note.append(" · 实例未设 PASSWORD，只能直连");
+                } else if (!Server.viaProxy()) {
+                    note.append(" · 直连采集站");
+                } else if (Server.loggedIn()) {
+                    note.append(" · 经实例取数");
+                } else {
+                    note.append(" · 未登录，直连采集站");
+                }
+                instanceNote = note.toString();
+                Prefs.sync(this);
+                sourceAdapter.refresh();
+                updateSourceCount();
+                String nextSignature = sourceSignature();
+                boolean firstLoad = !initialLoaded;
+                boolean changed = firstLoad || !nextSignature.equals(lastSourceSignature);
+                lastSourceSignature = nextSignature;
+                initialLoaded = true;
+                if (firstLoad) {
+                    cache.clear();
+                    classCache.clear();
+                    selected = null;
+                    categorySource = null;
+                    startDefaultLanding();
+                } else if (changed) {
+                    // The collectors or session changed, so refresh the active view if needed.
+                    cache.clear();
+                    classCache.clear();
+                    selected = null;
+                    categorySource = null;
+                    if (panel == Panel.SHELF) {
+                        openShelf();
+                        runSearch(query);
+                    } else if (panel == Panel.LIVE) {
+                        openLive();
+                    }
+                }
+                // Everything the instance proxies needs its session, so ask for the password
+                // right away instead of leaving the TV silently on direct connections. With the
+                // proxy switch off there is nothing to log in for.
+                if (Server.viaProxy() && r.passwordRequired && !Server.loggedIn()) {
+                    promptLogin();
+                }
+            });
+        });
+    }
+
+    private void startDefaultLanding() {
+        if (!query.isEmpty()) {
+            openShelf();
+            runSearch(query);
+        } else {
+            openDouban(true);
+        }
+    }
+
+    private final InstanceDialogs.Host dialogHost = new InstanceDialogs.Host() {
+        @Override
+        public void setStatusText(String text) {
+            status.setText(text);
+        }
+
+        @Override
+        public void onLoginResult(boolean ok) {
+            if (ok) {
+                status.setText("已登录");
+                updateSourceCount();
+                syncSources();
+            } else {
+                status.setText("登录失败：密码错误，或实例没有设置 PASSWORD");
+            }
+        }
+
+        @Override
+        public void onSettingsSaved(boolean reloginStarted, boolean ok) {
+            status.setText(ok ? "已登录" : "登录失败：密码错误");
+            updateSourceCount();
+        }
+
+        @Override
+        public void onSourcesCacheReapplied() {
+            liveCache.clear();
+            sourceAdapter.refresh();
+            updateSourceCount();
+            if (panel == Panel.LIVE) {
+                openLive();
+            }
+        }
+
+        @Override
+        public void onLogoutCleared() {
+            instanceNote = "已清除登录信息";
+            updateSourceCount();
+        }
+
+        @Override
+        public void onSyncRequested() {
+            syncSources();
+        }
+
+        @Override
+        public void onLoginDialogDismissed() {
+            loginShowing = false;
+        }
+    };
+
+    /** Asks for the instance password; every data request needs that session. */
+    private void promptLogin() {
+        if (loginShowing || isFinishing() || isDestroyed()) {
+            return;
+        }
+        loginShowing = true;
+        InstanceDialogs.showLogin(this, dialogHost);
+    }
+
+    /** Instance address, password and the switches that decide how data is fetched. */
+    private void openSettings() {
+        InstanceDialogs.showSettings(this, dialogHost);
+    }
+
+    // ---------------------------------------------------------------- scan helper
+
+    private void openScanHelper() {
+        stopLanServer();
+        LanHelperServer.Defaults defaults = new LanHelperServer.Defaults();
+        defaults.sourcesUrls = Server.sourcesUrlsRaw();
+        defaults.url = Server.url();
+        defaults.alt = Server.altUrl();
+        defaults.liveUrls = Server.customLiveUrlsRaw();
+
+        lanServer = new LanHelperServer(new LanHelperServer.Callback() {
+            @Override
+            public void onRemoteSearch(String keyword) {
+                final String q = keyword == null ? "" : keyword.trim();
+                AppExecutors.postMain(() -> {
+                    if (isFinishing() || isDestroyed() || q.isEmpty()) {
+                        return;
+                    }
+                    dismissScanDialog();
+                    openedFromDouban = false;
+                    search.setText(q);
+                    selected = null;
+                    openShelf();
+                    runSearch(q);
+                });
+            }
+
+            @Override
+            public void onRemoteConfig(String sourcesUrls, String url, String alt, String password, String liveUrls) {
+                AppExecutors.postMain(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (sourcesUrls != null) {
+                        Server.setSourcesUrls(sourcesUrls);
+                    }
+                    if (url != null || alt != null) {
+                        Server.setUrls(url == null ? Server.url() : url, alt == null ? Server.altUrl() : alt);
+                    }
+                    if (liveUrls != null) {
+                        Server.setCustomLiveUrls(liveUrls);
+                        Prefs.loadLiveSources(MainActivity.this);
+                        liveCache.clear();
+                    }
+                    dismissScanDialog();
+                    Toast.makeText(MainActivity.this, "已收到手机推送配置，正在同步…", Toast.LENGTH_SHORT).show();
+                    if (password != null && !password.trim().isEmpty()) {
+                        final String pwd = password.trim();
+                        status.setText("正在登录实例…");
+                        AppExecutors.network().execute(() -> {
+                            final boolean ok = Server.login(pwd);
+                            AppExecutors.postMain(() -> {
+                                if (isFinishing() || isDestroyed()) {
+                                    return;
+                                }
+                                status.setText(ok ? "已登录，正在同步数据源…" : "登录失败：密码错误");
+                                updateSourceCount();
+                                syncSources();
+                            });
+                        });
+                    } else {
+                        syncSources();
+                    }
+                });
+            }
+        }, defaults);
+
+        final String helperUrl;
+        try {
+            helperUrl = lanServer.start();
+        } catch (Exception e) {
+            stopLanServer();
+            status.setText("启动手机扫码服务失败：" + e.getMessage());
+            return;
+        }
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(2), dp(4), dp(2), dp(4));
+
+        Bitmap qr = QrCodeUtil.generate(helperUrl, dp(176));
+        if (qr != null) {
+            LinearLayout qrFrame = new LinearLayout(this);
+            qrFrame.setBackgroundResource(R.drawable.bg_qr_frame);
+            int qrPad = dp(10);
+            qrFrame.setPadding(qrPad, qrPad, qrPad, qrPad);
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(qr);
+            qrFrame.addView(iv, new LinearLayout.LayoutParams(dp(176), dp(176)));
+            row.addView(qrFrame, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        LinearLayout infoCol = new LinearLayout(this);
+        infoCol.setOrientation(LinearLayout.VERTICAL);
+        infoCol.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        if (qr != null) {
+            infoLp.setMarginStart(dp(18));
+        }
+        row.addView(infoCol, infoLp);
+
+        TextView urlLabel = new TextView(this);
+        urlLabel.setText("局域网助手访问地址");
+        urlLabel.setTextColor(getColor(R.color.text_dim));
+        urlLabel.setTextSize(12f);
+        infoCol.addView(urlLabel);
+
+        TextView urlView = new TextView(this);
+        urlView.setText(helperUrl);
+        urlView.setTextColor(getColor(R.color.accent));
+        urlView.setTypeface(null, Typeface.BOLD);
+        urlView.setTextSize(15f);
+        urlView.setBackgroundResource(R.drawable.bg_input);
+        urlView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        urlLp.topMargin = dp(6);
+        infoCol.addView(urlView, urlLp);
+
+        TextView tip = new TextView(this);
+        tip.setText("确保 iPhone 与电视在同一 Wi-Fi，用系统相机扫码或在 Safari 打开上方地址，即可远程推片搜索或配置实例与自定义直播源。");
+        tip.setTextColor(getColor(R.color.text_dim));
+        tip.setTextSize(12f);
+        tip.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams tipLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tipLp.topMargin = dp(10);
+        infoCol.addView(tip, tipLp);
+
+        dismissScanDialog();
+        scanDialog = TvDialogs.builder(this)
+                .title("iPhone 扫码助手")
+                .subtitle("手机无线搜片与快速配源（配置生效或推片后将自动关闭）")
+                .contentView(row)
+                .widthDp(600)
+                .negative("关闭", null)
+                .onDismiss(() -> {
+                    scanDialog = null;
+                    stopLanServer();
+                })
+                .show();
+    }
+
+    private void dismissScanDialog() {
+        if (scanDialog != null) {
+            if (scanDialog.isShowing()) {
+                scanDialog.dismiss();
+            }
+            scanDialog = null;
+        }
+    }
+
+    private void stopLanServer() {
+        if (lanServer != null) {
+            lanServer.stop();
+            lanServer = null;
+        }
     }
 
     // ---------------------------------------------------------------- panels
 
+    private void hideTabBar() {
+        if (tabBarScroll != null) {
+            tabBarScroll.setVisibility(View.GONE);
+        }
+        if (tabBar != null) {
+            tabBar.removeAllViews();
+        }
+    }
+
+    private Button makeTabButton(int viewId, String text, boolean active) {
+        Button btn = new Button(this);
+        btn.setId(viewId);
+        btn.setText(text);
+        btn.setTextSize(13f);
+        btn.setAllCaps(false);
+        btn.setStateListAnimator(null);
+        btn.setFocusable(true);
+        btn.setSelected(active);
+        btn.setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
+        btn.setMinHeight(0);
+        btn.setMinWidth(0);
+        btn.setHeight(dp(38));
+        btn.setPadding(dp(14), 0, dp(14), 0);
+        btn.setBackgroundResource(R.drawable.bg_pill);
+        btn.setTextColor(getColor(active ? R.color.accent : R.color.text_dim));
+        btn.setNextFocusUpId(R.id.search);
+        btn.setNextFocusDownId(R.id.results);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginEnd(dp(8));
+        btn.setLayoutParams(lp);
+        return btn;
+    }
+
+    /** Home view: Douban trending recommendations by category. */
+    private void openDouban(boolean fallbackToShelfOnFail) {
+        panel = Panel.DOUBAN;
+        moreBtn.setVisibility(View.GONE);
+        clearBtn.setVisibility(View.GONE);
+        results.setAdapter(doubanAdapter);
+        updateGridSpanCount();
+        sourceAdapter.rebind();
+        renderDoubanTabs();
+        loadDouban(doubanTab, fallbackToShelfOnFail, false);
+    }
+
+    private void renderDoubanTabs() {
+        tabBar.removeAllViews();
+        DoubanApi.Tab[] tabs = DoubanApi.Tab.values();
+        for (int i = 0; i < tabs.length; i++) {
+            final DoubanApi.Tab t = tabs[i];
+            Button btn = makeTabButton(View.generateViewId(), t.label, t == doubanTab);
+            btn.setOnClickListener(v -> {
+                if (doubanTab == t && doubanCache.containsKey(t)) {
+                    return;
+                }
+                doubanTab = t;
+                renderDoubanTabs();
+                loadDouban(t, false, false);
+            });
+            tabBar.addView(btn);
+        }
+        tabBarScroll.setVisibility(View.VISIBLE);
+        updateGridFocusTarget();
+    }
+
+    private void loadDouban(DoubanApi.Tab tab, boolean fallbackToShelfOnFail, boolean loadMore) {
+        List<DoubanApi.Item> cached = doubanCache.get(tab);
+        if (!loadMore && cached != null && !cached.isEmpty()) {
+            doubanLoading = false;
+            doubanAdapter.setItems(cached);
+            status.setText("豆瓣 · " + tab.label + " · 已显示 " + cached.size() + " 部（点海报一键全网找片）");
+            updateGridFocusTarget();
+            focusGridIfInitial();
+            return;
+        }
+        final int start = loadMore && cached != null ? cached.size() : 0;
+        final int gen = ++doubanGeneration;
+        doubanLoading = true;
+        status.setText(loadMore ? "正在加载更多豆瓣" + tab.label + "…" : "正在加载豆瓣" + tab.label + "…");
+
+        AppExecutors.network().execute(() -> {
+            List<DoubanApi.Item> fetched = DoubanApi.fetch(tab, start, DOUBAN_PAGE_SIZE);
+            AppExecutors.postMain(() -> {
+                if (isFinishing() || isDestroyed() || gen != doubanGeneration || panel != Panel.DOUBAN || doubanTab != tab) {
+                    return;
+                }
+                doubanLoading = false;
+                if (fetched.isEmpty() && start == 0) {
+                    if (fallbackToShelfOnFail) {
+                        status.setText("豆瓣榜单暂不可用，已切换为聚合片库");
+                        openShelf();
+                        runSearch(query);
+                    } else {
+                        doubanAdapter.setItems(new ArrayList<>());
+                        status.setText("豆瓣" + tab.label + "暂无数据");
+                    }
+                    return;
+                }
+                List<DoubanApi.Item> combined = new ArrayList<>();
+                if (start > 0 && cached != null) {
+                    combined.addAll(cached);
+                }
+                combined.addAll(fetched);
+                doubanCache.put(tab, combined);
+                doubanHasMoreMap.put(tab, fetched.size() >= DOUBAN_PAGE_SIZE);
+                doubanAdapter.setItems(combined);
+                status.setText("豆瓣 · " + tab.label + " · 已显示 " + combined.size() + " 部（点海报一键全网找片）");
+                updateGridFocusTarget();
+                focusGridIfInitial();
+            });
+        });
+    }
+
+    /** Live TV panel backed by gateway liveSources and custom M3U URLs. */
+    private void openLive() {
+        panel = Panel.LIVE;
+        moreBtn.setVisibility(View.GONE);
+        clearBtn.setVisibility(View.GONE);
+        results.setAdapter(liveAdapter);
+        updateGridSpanCount();
+        sourceAdapter.rebind();
+
+        List<LiveSources.LiveSource> sources = LiveSources.ALL;
+        if (sources.isEmpty()) {
+            hideTabBar();
+            liveChannels = new ArrayList<>();
+            liveAdapter.setItems(liveChannels);
+            status.setText("暂无直播源，请在「实例设置」或「手机扫码」中添加 M3U 地址");
+            updateGridFocusTarget();
+            return;
+        }
+        if (liveSourceIndex < 0 || liveSourceIndex >= sources.size()) {
+            liveSourceIndex = 0;
+        }
+        loadLiveSource(sources.get(liveSourceIndex));
+    }
+
+    private void loadLiveSource(LiveSources.LiveSource src) {
+        List<LiveSources.Channel> cached = liveCache.get(src.key);
+        if (cached != null) {
+            liveChannels = cached;
+            renderLiveTabs();
+            applyLiveFilter();
+            return;
+        }
+        final int gen = ++liveGeneration;
+        liveChannels = new ArrayList<>();
+        liveAdapter.setItems(liveChannels);
+        renderLiveTabs();
+        status.setText("正在加载直播源「" + src.name + "」…");
+
+        AppExecutors.network().execute(() -> {
+            LiveSources.FetchResult res = LiveSources.fetchChannelsResult(src);
+            AppExecutors.postMain(() -> {
+                if (isFinishing() || isDestroyed() || gen != liveGeneration || panel != Panel.LIVE) {
+                    return;
+                }
+                if (res.error != null) {
+                    status.setText("直播源「" + src.name + "」加载失败：" + res.error);
+                    return;
+                }
+                liveCache.put(src.key, res.channels);
+                liveChannels = res.channels;
+                liveGroup = "全部";
+                renderLiveTabs();
+                applyLiveFilter();
+                focusGridIfInitial();
+            });
+        });
+    }
+
+    private void renderLiveTabs() {
+        tabBar.removeAllViews();
+        List<LiveSources.LiveSource> sources = LiveSources.ALL;
+        if (sources.size() > 1) {
+            for (int i = 0; i < sources.size(); i++) {
+                final int idx = i;
+                LiveSources.LiveSource src = sources.get(i);
+                Button btn = makeTabButton(View.generateViewId(), "源:" + src.name, i == liveSourceIndex);
+                btn.setOnClickListener(v -> {
+                    if (liveSourceIndex == idx) {
+                        return;
+                    }
+                    liveSourceIndex = idx;
+                    liveGroup = "全部";
+                    loadLiveSource(sources.get(idx));
+                });
+                tabBar.addView(btn);
+            }
+        }
+        Set<String> groups = new LinkedHashSet<>();
+        groups.add("全部");
+        groups.add("★ 收藏");
+        for (LiveSources.Channel c : liveChannels) {
+            groups.add(TextUtils.isEmpty(c.group) ? "未分组" : c.group);
+        }
+        if (!groups.contains(liveGroup)) {
+            liveGroup = "全部";
+        }
+        for (final String grp : groups) {
+            Button btn = makeTabButton(View.generateViewId(), grp, grp.equals(liveGroup));
+            btn.setOnClickListener(v -> {
+                liveGroup = grp;
+                renderLiveTabs();
+                applyLiveFilter();
+            });
+            tabBar.addView(btn);
+        }
+        tabBarScroll.setVisibility(tabBar.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        updateGridFocusTarget();
+    }
+
+    private void applyLiveFilter() {
+        List<LiveSources.Channel> filtered = new ArrayList<>();
+        if ("★ 收藏".equals(liveGroup)) {
+            for (LiveSources.Channel c : liveChannels) {
+                if (Prefs.isLiveFavorite(this, c.url)) {
+                    filtered.add(c);
+                }
+            }
+        } else if ("全部".equals(liveGroup)) {
+            filtered.addAll(liveChannels);
+        } else {
+            for (LiveSources.Channel c : liveChannels) {
+                String g = TextUtils.isEmpty(c.group) ? "未分组" : c.group;
+                if (liveGroup.equals(g)) {
+                    filtered.add(c);
+                }
+            }
+        }
+        liveAdapter.setItems(filtered);
+        String srcName = LiveSources.ALL.isEmpty() || liveSourceIndex >= LiveSources.ALL.size()
+                ? "" : LiveSources.ALL.get(liveSourceIndex).name;
+        if (filtered.isEmpty()) {
+            status.setText(srcName + " · " + liveGroup + " · 暂无频道");
+        } else {
+            status.setText("直播 · " + srcName + " · " + liveGroup + " · " + filtered.size() + " 个频道（右键★收藏）");
+        }
+        updateGridFocusTarget();
+    }
+
     /** Back to the merged or single source shelf. */
     private void openShelf() {
         panel = Panel.SHELF;
+        hideTabBar();
         clearBtn.setVisibility(View.GONE);
         results.setAdapter(posterAdapter);
+        updateGridSpanCount();
         sourceAdapter.rebind();
     }
 
     /** The right panel lists the titles that were watched. */
     private void openHistory() {
         panel = Panel.HISTORY;
+        hideTabBar();
         moreBtn.setVisibility(View.GONE);
         clearBtn.setVisibility(View.VISIBLE);
         sourceAdapter.rebind();
@@ -360,7 +1353,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void showHistory() {
         results.setAdapter(historyAdapter);
-        grid.setSpanCount(Math.max(3, results.getWidth() / dp(180)));
+        updateGridSpanCount();
         List<History.Entry> list = new ArrayList<>(historyIndex.values());
         historyAdapter.setItems(list);
         if (list.isEmpty()) {
@@ -390,31 +1383,13 @@ public class MainActivity extends AppCompatActivity {
             status.setText("这条记录没有播放地址");
             return;
         }
-        Sources.Source s = Sources.byKey(e.sourceKey);
-        Intent i = new Intent(this, PlayerActivity.class);
-        i.putExtra("url", e.episodeUrl);
-        i.putExtra("referer", e.referer.isEmpty()
-                ? (s == null ? "" : s.origin() + "/") : e.referer);
-        i.putExtra("resumePosition", e.finished ? 0L : e.positionMs);
-        i.putExtra("durationMs", e.durationMs);
-        i.putExtra("title", e.name);
-        i.putExtra("episodeName", e.episodeName);
-        i.putExtra("pic", e.pic);
-        i.putExtra("year", e.year);
-        i.putExtra("type", e.type);
-        i.putExtra("remarks", e.remarks);
-        i.putExtra("playUrl", e.playUrl);
-        i.putExtra("playFrom", e.playFrom);
-        i.putExtra("sourceKey", e.sourceKey);
-        i.putExtra("sourceName", e.sourceName);
-        i.putExtra("vodId", e.id);
-        i.putExtra("historyKey", e.key);
-        startActivity(i);
+        startActivity(MovieExtras.playIntentFromHistory(this, e, Sources.byKey(e.sourceKey)));
     }
 
     /** The right panel lists the categories of one collector. */
     private void openCategories() {
         panel = Panel.CATEGORIES;
+        hideTabBar();
         categoryParent = null;
         moreBtn.setVisibility(View.GONE);
         clearBtn.setVisibility(View.GONE);
@@ -425,7 +1400,7 @@ public class MainActivity extends AppCompatActivity {
     private void loadCategories() {
         results.setAdapter(categoryAdapter);
         categoryAdapter.setItems(new ArrayList<>());
-        grid.setSpanCount(Math.max(3, results.getWidth() / dp(180)));
+        updateGridSpanCount();
         if (categorySource != null) {
             fetchCategories(categorySource);
         } else {
@@ -449,9 +1424,9 @@ public class MainActivity extends AppCompatActivity {
         status.setText("正在找能用的分类…");
         final int[] done = {0};
         for (final Sources.Source s : probes) {
-            pool.execute(() -> {
+            AppExecutors.network().execute(() -> {
                 List<Api.Category> cats = Api.classes(s);
-                main.post(() -> {
+                AppExecutors.postMain(() -> {
                     if (gen != categoryGeneration) {
                         return;
                     }
@@ -477,9 +1452,9 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         status.setText("正在读取 " + s.name + " 的分类…");
-        pool.execute(() -> {
+        AppExecutors.network().execute(() -> {
             List<Api.Category> cats = Api.classes(s);
-            main.post(() -> {
+            AppExecutors.postMain(() -> {
                 if (gen != categoryGeneration) {
                     return;
                 }
@@ -522,10 +1497,10 @@ public class MainActivity extends AppCompatActivity {
         }
         resolvingSources.add(s.key);
         status.setText("正在分析 " + s.name + " 的分类层级…");
-        pool.execute(() -> {
+        AppExecutors.network().execute(() -> {
             Api.resolveParents(s, cats);
             Prefs.saveCategoryTree(MainActivity.this, s.key, Api.encodeTree(cats));
-            main.post(() -> {
+            AppExecutors.postMain(() -> {
                 resolvingSources.remove(s.key);
                 if (categorySource == s && panel == Panel.CATEGORIES) {
                     showCategoryList(topLevel(cats), s.name + " · 点一个分类");
@@ -596,7 +1571,7 @@ public class MainActivity extends AppCompatActivity {
         browseTotal = 0;
         browsed.clear();
         results.setAdapter(posterAdapter);
-        grid.setSpanCount(Math.max(3, results.getWidth() / dp(180)));
+        updateGridSpanCount();
         posterAdapter.setItems(new ArrayList<>());
         moreBtn.setVisibility(View.GONE);
         clearBtn.setVisibility(View.GONE);
@@ -604,9 +1579,9 @@ public class MainActivity extends AppCompatActivity {
 
         final int gen = ++generation;
         status.setText("正在读取 " + c.typeName + "…");
-        pool.execute(() -> {
+        AppExecutors.network().execute(() -> {
             Api.Page p = Api.categoryPage(categorySource, c.typeId, 1);
-            main.post(() -> {
+            AppExecutors.postMain(() -> {
                 if (gen != generation) {
                     return;
                 }
@@ -662,9 +1637,9 @@ public class MainActivity extends AppCompatActivity {
         final int[] empty = {0};
         final int[] failed = {0};
         for (final Sources.Source s : active) {
-            pool.execute(() -> {
+            AppExecutors.network().execute(() -> {
                 Api.Page p = cached(next, s);
-                main.post(() -> {
+                AppExecutors.postMain(() -> {
                     if (gen != generation) {
                         return;
                     }
@@ -677,6 +1652,9 @@ public class MainActivity extends AppCompatActivity {
                             add(m);
                         }
                         posterAdapter.setItems(new ArrayList<>(found.values()));
+                        if (!found.isEmpty()) {
+                            focusGridIfInitial();
+                        }
                     }
                     done[0]++;
                     int usable = done[0] - empty[0] - failed[0];
@@ -684,9 +1662,10 @@ public class MainActivity extends AppCompatActivity {
                             + " 个源可用" + (empty[0] > 0 ? " · " + empty[0] + " 个源无结果" : "")
                             + (failed[0] > 0 ? " · " + failed[0] + " 个源连不上" : ""));
                     if (done[0] == active.size()) {
+                        focusGridIfInitial();
                         // Rebinding the grid drops the focused card, so hand the focus back.
                         View current = getCurrentFocus();
-                        if (current == null || current == search) {
+                        if (!imeOpen && !drawerOpen && (current == null || current == search)) {
                             focusGrid();
                         }
                     }
@@ -712,9 +1691,9 @@ public class MainActivity extends AppCompatActivity {
         updateGridFocusTarget();
         status.setText("正在读取 " + s.name + "…");
 
-        pool.execute(() -> {
+        AppExecutors.network().execute(() -> {
             Api.Page p = next.isEmpty() ? Api.catalogue(s, 1) : Api.searchPage(s, next, 1);
-            main.post(() -> {
+            AppExecutors.postMain(() -> {
                 if (gen != generation) {
                     return;
                 }
@@ -738,14 +1717,14 @@ public class MainActivity extends AppCompatActivity {
         loadingMore = true;
         status.setText("正在读取 " + browseLabel + " 第 " + next + " 页…");
 
-        pool.execute(() -> {
+        AppExecutors.network().execute(() -> {
             Api.Page p;
             if (browseType == BROWSE_CATEGORY) {
                 p = Api.categoryPage(s, currentCategory.typeId, next);
             } else {
                 p = q.isEmpty() ? Api.catalogue(s, next) : Api.searchPage(s, q, next);
             }
-            main.post(() -> {
+            AppExecutors.postMain(() -> {
                 if (gen != generation) {
                     return;
                 }
@@ -759,7 +1738,8 @@ public class MainActivity extends AppCompatActivity {
         if (p.failed) {
             moreBtn.setVisibility(View.GONE);
             updateGridFocusTarget();
-            status.setText(browseLabel + " · 连不上（网络被阻断或站点已下线）");
+            status.setText(browseLabel + " · 连不上（网络被阻断或站点已下线）"
+                    + (p.error.isEmpty() ? "" : " · " + p.error));
             return;
         }
         if (replace) {
@@ -795,9 +1775,10 @@ public class MainActivity extends AppCompatActivity {
             moreBtn.setVisibility(View.GONE);
         }
         updateGridFocusTarget();
+        initialFocusDone = true;
 
         View current = getCurrentFocus();
-        if (current == null || current == search) {
+        if (!imeOpen && !drawerOpen && (current == null || current == search)) {
             focusGrid();
         }
     }
@@ -811,43 +1792,85 @@ public class MainActivity extends AppCompatActivity {
         }
         Api.Page page = q.isEmpty() ? Api.catalogue(s, 1) : Api.searchPage(s, q, 1);
         if (!page.failed) {
-            if (cache.size() > 300) {
-                cache.clear();
-            }
             cache.put(key, page);
         }
         return page;
     }
 
     private void add(Api.Movie m) {
+        if (m == null || TextUtils.isEmpty(m.name)) {
+            return;
+        }
+        String norm = Api.normalizeTitle(m.name);
+        if (norm.isEmpty()) {
+            norm = m.name.trim();
+        }
+        Api.Movie existing = found.get(norm);
+        String key = norm;
+        if (existing != null && isDistinctYear(existing.year, m.year)) {
+            key = norm + "|" + m.year.trim();
+            existing = found.get(key);
+        }
+        if (existing != null) {
+            appendMirror(existing, copyMovie(m));
+            return;
+        }
         if (found.size() >= MAX_RESULTS) {
             return;
         }
-        String key = m.name + "|" + m.year;
-        if (!found.containsKey(key)) {
-            found.put(key, m);
+        Api.Movie hostItem = copyMovie(m);
+        appendMirror(hostItem, hostItem);
+        found.put(key, hostItem);
+    }
+
+    private static Api.Movie copyMovie(Api.Movie src) {
+        Api.Movie m = new Api.Movie();
+        m.id = src.id;
+        m.name = src.name;
+        m.pic = src.pic;
+        m.content = src.content;
+        m.year = src.year;
+        m.area = src.area;
+        m.type = src.type;
+        m.remarks = src.remarks;
+        m.playUrl = src.playUrl;
+        m.playFrom = src.playFrom;
+        m.sourceKey = src.sourceKey;
+        m.sourceName = src.sourceName;
+        m.typeName = src.typeName;
+        m.typeId = src.typeId;
+        m.parentTypeId = src.parentTypeId;
+        return m;
+    }
+
+    private static boolean isDistinctYear(String a, String b) {
+        if (a == null || b == null) {
+            return false;
         }
+        String ya = a.trim();
+        String yb = b.trim();
+        return YEAR_4.matcher(ya).matches() && YEAR_4.matcher(yb).matches() && !ya.equals(yb);
+    }
+
+    private static void appendMirror(Api.Movie target, Api.Movie candidate) {
+        for (Api.Movie have : target.mirrors) {
+            if (have.sourceKey.equals(candidate.sourceKey) && have.id.equals(candidate.id)) {
+                return;
+            }
+        }
+        target.mirrors.add(candidate);
     }
 
     private void openDetail(Api.Movie m) {
-        Intent i = new Intent(this, DetailActivity.class);
-        i.putExtra("id", m.id);
-        i.putExtra("name", m.name);
-        i.putExtra("pic", m.pic);
-        i.putExtra("content", m.content);
-        i.putExtra("year", m.year);
-        i.putExtra("area", m.area);
-        i.putExtra("type", m.type);
-        i.putExtra("remarks", m.remarks);
-        i.putExtra("playUrl", m.playUrl);
-        i.putExtra("playFrom", m.playFrom);
-        i.putExtra("sourceKey", m.sourceKey);
-        i.putExtra("sourceName", m.sourceName);
-        startActivity(i);
+        startActivity(MovieExtras.detailIntent(this, m));
     }
 
     @Override
     public void onBackPressed() {
+        if (drawerOpen) {
+            closeDrawer();
+            return;
+        }
         if (panel == Panel.CATEGORY_VIDEOS) {
             if (categoryParent != null) {
                 panel = Panel.CATEGORIES;
@@ -867,13 +1890,16 @@ public class MainActivity extends AppCompatActivity {
                         categorySource == null ? "分类" : categorySource.name + " · 点一个分类");
                 return;
             }
-            openShelf();
-            runSearch(query);
+            openDouban(false);
             return;
         }
-        if (panel == Panel.HISTORY) {
-            openShelf();
-            runSearch(query);
+        if (panel == Panel.HISTORY || panel == Panel.LIVE) {
+            openDouban(false);
+            return;
+        }
+        if (panel == Panel.SHELF && openedFromDouban) {
+            openedFromDouban = false;
+            openDouban(false);
             return;
         }
         super.onBackPressed();
@@ -882,452 +1908,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        pool.shutdownNow();
-    }
-
-    /**
-     * The collector list. A row shows the site's contents, the switch on its right turns the
-     * collector on or off.
-     */
-    static class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
-        interface OnToggle {
-            void onToggle(Sources.Source s, boolean on);
-        }
-
-        interface OnSelect {
-            void onSelect(Sources.Source s);
-
-            void onOpenHistory();
-
-            void onOpenCategories();
-        }
-
-        private static final int TYPE_SOURCE = 0;
-        private static final int TYPE_HEADER = 1;
-        private static final int TYPE_ALL = 2;
-        private static final int TYPE_HISTORY = 3;
-        private static final int TYPE_CATEGORY = 4;
-        private static final Object ALL_ROW = new Object();
-        private static final Object HISTORY_ROW = new Object();
-        private static final Object CATEGORY_ROW = new Object();
-
-        private final MainActivity host;
-        private final OnToggle onToggle;
-        private final OnSelect onSelect;
-        private final List<Object> items = new ArrayList<>();
-        private RecyclerView list;
-
-        SourceAdapter(MainActivity host, OnToggle onToggle, OnSelect onSelect) {
-            this.host = host;
-            this.onToggle = onToggle;
-            this.onSelect = onSelect;
-            build();
-        }
-
-        void attach(RecyclerView list) {
-            this.list = list;
-        }
-
-        private void build() {
-            items.clear();
-            items.add(HISTORY_ROW);
-            items.add(CATEGORY_ROW);
-            items.add(ALL_ROW);
-            items.addAll(Sources.NORMAL);
-            if (!Sources.ADULT.isEmpty()) {
-                items.add("成人站（上游默认关闭）");
-                items.addAll(Sources.ADULT);
-            }
-        }
-
-        void refresh() {
-            build();
-            rebind();
-        }
-
-        /**
-         * Redraws the rows that are on screen. A full notifyDataSetChanged would detach the
-         * focused row and throw the D-pad back to the result grid.
-         */
-        void rebind() {
-            if (list == null) {
-                notifyDataSetChanged();
-                return;
-            }
-            for (int i = 0; i < list.getChildCount(); i++) {
-                RecyclerView.ViewHolder vh = list.getChildViewHolder(list.getChildAt(i));
-                int pos = vh.getBindingAdapterPosition();
-                if (pos != RecyclerView.NO_POSITION) {
-                    onBindViewHolder(vh, pos);
-                }
-            }
-        }
-
-        @Override
-        public int getItemViewType(int position) {
-            Object item = items.get(position);
-            if (item == ALL_ROW) {
-                return TYPE_ALL;
-            }
-            if (item == HISTORY_ROW) {
-                return TYPE_HISTORY;
-            }
-            if (item == CATEGORY_ROW) {
-                return TYPE_CATEGORY;
-            }
-            return item instanceof String ? TYPE_HEADER : TYPE_SOURCE;
-        }
-
-        @NonNull
-        @Override
-        public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            LayoutInflater inflater = LayoutInflater.from(parent.getContext());
-            return new SourceVH(inflater.inflate(R.layout.item_source, parent, false));
-        }
-
-        @Override
-        public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
-            final SourceVH vh = (SourceVH) holder;
-            Object item = items.get(position);
-            if (item instanceof String) {
-                vh.name.setText((String) item);
-                vh.name.setTextColor(host.getColor(R.color.text_dim));
-                vh.mark.setText("");
-                vh.state.setVisibility(View.GONE);
-                vh.itemView.setNextFocusRightId(View.NO_ID);
-                vh.itemView.setBackgroundResource(R.drawable.bg_source);
-                vh.itemView.setOnClickListener(null);
-                return;
-            }
-            if (item == HISTORY_ROW) {
-                vh.name.setText("继续观看");
-                vh.mark.setText("▶");
-                vh.mark.setTextColor(host.getColor(R.color.accent));
-                vh.state.setVisibility(View.GONE);
-                vh.state.setOnClickListener(null);
-                vh.itemView.setNextFocusRightId(View.NO_ID);
-                boolean active = host.panel == Panel.HISTORY;
-                vh.itemView.setBackgroundResource(active ? R.drawable.bg_source_sel : R.drawable.bg_source);
-                vh.name.setTextColor(host.getColor(active ? R.color.accent : R.color.text));
-                vh.itemView.setOnClickListener(v -> onSelect.onOpenHistory());
-                return;
-            }
-            if (item == CATEGORY_ROW) {
-                vh.name.setText("影视分类");
-                vh.mark.setText("▦");
-                vh.mark.setTextColor(host.getColor(R.color.accent));
-                vh.state.setVisibility(View.GONE);
-                vh.state.setOnClickListener(null);
-                vh.itemView.setNextFocusRightId(View.NO_ID);
-                boolean active = host.panel == Panel.CATEGORIES || host.panel == Panel.CATEGORY_VIDEOS;
-                vh.itemView.setBackgroundResource(active ? R.drawable.bg_source_sel : R.drawable.bg_source);
-                vh.name.setTextColor(host.getColor(active ? R.color.accent : R.color.text));
-                vh.itemView.setOnClickListener(v -> onSelect.onOpenCategories());
-                return;
-            }
-            if (item == ALL_ROW) {
-                vh.name.setText("全部采集站（合并）");
-                vh.mark.setText("全");
-                vh.mark.setTextColor(host.getColor(R.color.accent));
-                vh.state.setVisibility(View.GONE);
-                vh.state.setOnClickListener(null);
-                vh.itemView.setNextFocusRightId(View.NO_ID);
-                boolean active = host.panel == Panel.SHELF && host.selected == null;
-                vh.itemView.setBackgroundResource(
-                        active ? R.drawable.bg_source_sel : R.drawable.bg_source);
-                vh.name.setTextColor(host.getColor(active ? R.color.accent : R.color.text));
-                vh.itemView.setOnClickListener(v -> onSelect.onSelect(null));
-                return;
-            }
-
-            final Sources.Source s = (Sources.Source) item;
-            vh.name.setText(s.name);
-            boolean on = Prefs.isEnabled(host, s);
-            vh.mark.setText(on ? "✓" : "—");
-            vh.mark.setTextColor(host.getColor(on ? R.color.ok : R.color.text_dim));
-            vh.state.setVisibility(View.VISIBLE);
-            vh.state.setText(on ? "开" : "关");
-            vh.itemView.setNextFocusRightId(R.id.state);
-
-            boolean sel = host.panel == Panel.SHELF && host.selected == s;
-            vh.name.setTextColor(host.getColor(sel ? R.color.accent : R.color.text));
-            vh.itemView.setBackgroundResource(sel ? R.drawable.bg_source_sel : R.drawable.bg_source);
-
-            vh.state.setOnClickListener(v -> {
-                boolean now = !Prefs.isEnabled(host, s);
-                Prefs.setEnabled(host, s, now);
-                vh.mark.setText(now ? "✓" : "—");
-                vh.mark.setTextColor(host.getColor(now ? R.color.ok : R.color.text_dim));
-                vh.state.setText(now ? "开" : "关");
-                onToggle.onToggle(s, now);
-            });
-            vh.itemView.setOnClickListener(view -> onSelect.onSelect(s));
-        }
-
-        @Override
-        public int getItemCount() {
-            return items.size();
-        }
-
-        static class SourceVH extends RecyclerView.ViewHolder {
-            final TextView mark;
-            final TextView name;
-            final TextView state;
-
-            SourceVH(View v) {
-                super(v);
-                mark = v.findViewById(R.id.mark);
-                name = v.findViewById(R.id.name);
-                state = v.findViewById(R.id.state);
-            }
-        }
-    }
-
-    /** The result grid. */
-    static class PosterAdapter extends RecyclerView.Adapter<PosterAdapter.VH> {
-        private final MainActivity host;
-        private List<Api.Movie> items = new ArrayList<>();
-        private RecyclerView grid;
-
-        PosterAdapter(MainActivity host) {
-            this.host = host;
-        }
-
-        void setItems(List<Api.Movie> items) {
-            this.items = items;
-            notifyDataSetChanged();
-        }
-
-        /**
-         * Redraws the cards so a freshly filed position shows up on the badge. Only the visible
-         * cards are rebound: a full notifyDataSetChanged would drop the D-pad focus.
-         */
-        void refreshBadges() {
-            if (grid == null) {
-                return;
-            }
-            for (int i = 0; i < grid.getChildCount(); i++) {
-                View child = grid.getChildAt(i);
-                int pos = grid.getChildAdapterPosition(child);
-                RecyclerView.ViewHolder vh = grid.getChildViewHolder(child);
-                if (pos == RecyclerView.NO_POSITION || !(vh instanceof VH)) {
-                    continue;
-                }
-                bindBadge((VH) vh, items.get(pos));
-            }
-        }
-
-        private void bindBadge(VH holder, Api.Movie m) {
-            History.Entry seen = host.historyIndex.get(History.keyOf(m.sourceKey, m.id));
-            if (seen != null) {
-                holder.badge.setVisibility(View.VISIBLE);
-                holder.badge.setText(seen.finished ? "▶ 重看" : "▶ 续播");
-            } else {
-                holder.badge.setVisibility(View.GONE);
-            }
-        }
-
-        @NonNull
-        @Override
-        public VH onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            if (parent instanceof RecyclerView) {
-                grid = (RecyclerView) parent;
-            }
-            return new VH(LayoutInflater.from(parent.getContext()).inflate(R.layout.item_poster, parent, false));
-        }
-
-        @Override
-        public void onBindViewHolder(@NonNull VH holder, int position) {
-            Api.Movie m = items.get(position);
-            holder.title.setText(m.name);
-            StringBuilder sub = new StringBuilder();
-            if (!TextUtils.isEmpty(m.year)) {
-                sub.append(m.year);
-            }
-            if (!TextUtils.isEmpty(m.type)) {
-                if (sub.length() > 0) {
-                    sub.append(" · ");
-                }
-                sub.append(m.type);
-            }
-            sub.append(" · ").append(m.sourceName);
-            if (!TextUtils.isEmpty(m.remarks)) {
-                sub.append(" · ").append(m.remarks);
-            }
-            holder.subtitle.setText(sub.toString());
-            Sources.Source s = Sources.byKey(m.sourceKey);
-            ImageLoader.load(holder.poster, m.pic, s == null ? null : s.origin() + "/");
-            bindBadge(holder, m);
-            holder.itemView.setOnClickListener(v -> host.openDetail(m));
-            holder.itemView.setNextFocusUpId(host.gridUpTarget());
-            // The geometric focus search picks an arbitrary row of the collector list, so the
-            // D-pad always enters it at the top.
-            holder.itemView.setOnKeyListener((v, keyCode, event) -> {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                    host.focusSourceList();
-                    return true;
-                }
-                return false;
-            });
-        }
-
-        @Override
-        public int getItemCount() {
-            return items.size();
-        }
-
-        static class VH extends RecyclerView.ViewHolder {
-            final ImageView poster;
-            final TextView title;
-            final TextView subtitle;
-            final TextView badge;
-
-            VH(View v) {
-                super(v);
-                poster = v.findViewById(R.id.poster);
-                title = v.findViewById(R.id.title);
-                subtitle = v.findViewById(R.id.subtitle);
-                badge = v.findViewById(R.id.badge);
-            }
-        }
-    }
-
-    /** The category grid. */
-    static class CategoryAdapter extends RecyclerView.Adapter<CategoryAdapter.VH> {
-        private final MainActivity host;
-        private List<Api.Category> items = new ArrayList<>();
-
-        CategoryAdapter(MainActivity host) {
-            this.host = host;
-        }
-
-        void setItems(List<Api.Category> items) {
-            this.items = items;
-            notifyDataSetChanged();
-        }
-
-        @NonNull
-        @Override
-        public VH onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            return new VH(LayoutInflater.from(parent.getContext()).inflate(R.layout.item_category, parent, false));
-        }
-
-        @Override
-        public void onBindViewHolder(@NonNull VH holder, int position) {
-            Api.Category c = items.get(position);
-            holder.name.setText(c.typeName);
-            int kids = host.childrenOf(c).size();
-            if (kids > 0) {
-                holder.parent.setText(kids + " 个子类");
-            } else if (c.parentName.isEmpty()) {
-                holder.parent.setText("分类");
-            } else {
-                holder.parent.setText(c.parentName + " · 子类");
-            }
-            holder.itemView.setOnClickListener(v -> host.openCategory(c));
-            holder.itemView.setNextFocusUpId(host.gridUpTarget());
-            holder.itemView.setOnKeyListener((v, keyCode, event) -> {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                    host.focusSourceList();
-                    return true;
-                }
-                return false;
-            });
-        }
-
-        @Override
-        public int getItemCount() {
-            return items.size();
-        }
-
-        static class VH extends RecyclerView.ViewHolder {
-            final TextView name;
-            final TextView parent;
-
-            VH(View v) {
-                super(v);
-                name = v.findViewById(R.id.cat_name);
-                parent = v.findViewById(R.id.cat_parent);
-            }
-        }
-    }
-
-    /** The titles that were watched, with how far they got. */
-    static class HistoryAdapter extends RecyclerView.Adapter<HistoryAdapter.VH> {
-        private final MainActivity host;
-        private List<History.Entry> items = new ArrayList<>();
-
-        HistoryAdapter(MainActivity host) {
-            this.host = host;
-        }
-
-        void setItems(List<History.Entry> items) {
-            this.items = items;
-            notifyDataSetChanged();
-        }
-
-        @NonNull
-        @Override
-        public VH onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            return new VH(LayoutInflater.from(parent.getContext()).inflate(R.layout.item_history, parent, false));
-        }
-
-        @Override
-        public void onBindViewHolder(@NonNull VH holder, int position) {
-            History.Entry e = items.get(position);
-            holder.title.setText(e.name);
-            StringBuilder sub = new StringBuilder();
-            if (!e.episodeName.isEmpty()) {
-                sub.append(e.episodeName);
-            }
-            if (e.sourceName != null && !e.sourceName.isEmpty()) {
-                if (sub.length() > 0) {
-                    sub.append(" · ");
-                }
-                sub.append(e.sourceName);
-            }
-            holder.subtitle.setText(sub.toString());
-            if (e.finished) {
-                holder.progress.setProgress(100);
-                holder.time.setText("已看完 · 重新观看");
-            } else {
-                holder.progress.setProgress(e.progressPercent());
-                holder.time.setText(History.formatMs(e.positionMs)
-                        + (e.durationMs > 0 ? " / " + History.formatMs(e.durationMs) : ""));
-            }
-            Sources.Source s = Sources.byKey(e.sourceKey);
-            ImageLoader.load(holder.poster, e.pic, s == null ? null : s.origin() + "/");
-            holder.itemView.setOnClickListener(v -> host.resume(e));
-            holder.itemView.setNextFocusUpId(host.gridUpTarget());
-            holder.itemView.setOnKeyListener((v, keyCode, event) -> {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                    host.focusSourceList();
-                    return true;
-                }
-                return false;
-            });
-        }
-
-        @Override
-        public int getItemCount() {
-            return items.size();
-        }
-
-        static class VH extends RecyclerView.ViewHolder {
-            final ImageView poster;
-            final TextView title;
-            final TextView subtitle;
-            final TextView time;
-            final ProgressBar progress;
-
-            VH(View v) {
-                super(v);
-                poster = v.findViewById(R.id.poster);
-                title = v.findViewById(R.id.title);
-                subtitle = v.findViewById(R.id.subtitle);
-                time = v.findViewById(R.id.time);
-                progress = v.findViewById(R.id.progress);
-            }
-        }
+        dismissScanDialog();
+        stopLanServer();
+        Server.setListener(null);
     }
 }

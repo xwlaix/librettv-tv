@@ -2,16 +2,38 @@ plugins {
     id 'com.android.application'
 }
 
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withReader('UTF-8') { reader ->
+        localProps.load(reader)
+    }
+}
+
+def toJavaStringLiteral = { String value ->
+    def safe = value ?: ''
+    '"' + safe.replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
 android {
     namespace 'com.gathin.librettv'
     compileSdk 34
+
+    buildFeatures {
+        buildConfig true
+    }
 
     defaultConfig {
         applicationId 'com.gathin.librettv'
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 3
+        versionName '1.2'
+
+        buildConfigField "String", "DEFAULT_URL", toJavaStringLiteral(localProps.getProperty('librettv.defaultUrl', ''))
+        buildConfigField "String", "DEFAULT_ALT", toJavaStringLiteral(localProps.getProperty('librettv.defaultAlt', ''))
+        buildConfigField "String", "DEFAULT_PASSWORD", toJavaStringLiteral(localProps.getProperty('librettv.defaultPassword', ''))
+        buildConfigField "String", "DEFAULT_SOURCES_URLS", toJavaStringLiteral(localProps.getProperty('librettv.defaultSourcesUrls', ''))
     }
 
     buildTypes {
@@ -37,4 +59,7 @@ dependencies {
     implementation 'androidx.media3:media3-exoplayer:1.3.1'
     implementation 'androidx.media3:media3-exoplayer-hls:1.3.1'
     implementation 'androidx.media3:media3-ui:1.3.1'
+    implementation 'io.nayuki:qrcodegen:1.8.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }

@@ -20,6 +20,9 @@ public final class History {
     /** Below this many milliseconds the title barely started, so it is not worth remembering. */
     private static final long MIN_POSITION_MS = 5000;
 
+    private static final Object LOCK = new Object();
+    private static List<Entry> cache;
+
     public static final class Entry {
         public String key = "";
         public String sourceKey = "";
@@ -54,15 +57,54 @@ public final class History {
     private History() {
     }
 
+    private static Context appContext(Context c) {
+        Context app = c.getApplicationContext();
+        return app != null ? app : c;
+    }
+
     private static SharedPreferences prefs(Context c) {
-        return c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        return appContext(c).getSharedPreferences(FILE, Context.MODE_PRIVATE);
     }
 
     public static String keyOf(String sourceKey, String id) {
         return sourceKey + "|" + id;
     }
 
-    public static List<Entry> list(Context c) {
+    private static Entry copyEntry(Entry e) {
+        if (e == null) {
+            return null;
+        }
+        Entry copy = new Entry();
+        copy.key = e.key;
+        copy.sourceKey = e.sourceKey;
+        copy.sourceName = e.sourceName;
+        copy.id = e.id;
+        copy.name = e.name;
+        copy.pic = e.pic;
+        copy.year = e.year;
+        copy.type = e.type;
+        copy.remarks = e.remarks;
+        copy.playUrl = e.playUrl;
+        copy.playFrom = e.playFrom;
+        copy.episodeName = e.episodeName;
+        copy.episodeUrl = e.episodeUrl;
+        copy.referer = e.referer;
+        copy.positionMs = e.positionMs;
+        copy.durationMs = e.durationMs;
+        copy.updatedAt = e.updatedAt;
+        copy.finished = e.finished;
+        return copy;
+    }
+
+    private static List<Entry> copyList(List<Entry> src) {
+        List<Entry> out = new ArrayList<>(src.size());
+        for (Entry e : src) {
+            out.add(copyEntry(e));
+        }
+        return out;
+    }
+
+    private static List<Entry> loadFromPrefs(Context c) {
         List<Entry> out = new ArrayList<>();
         String raw = prefs(c).getString(KEY, null);
         if (raw == null || raw.isEmpty()) {
@@ -110,6 +152,18 @@ public final class History {
         return out;
     }
 
+    public static List<Entry> list(Context c) {
+        if (c == null) {
+            return new ArrayList<>();
+        }
+        synchronized (LOCK) {
+            if (cache == null) {
+                cache = loadFromPrefs(c);
+            }
+            return copyList(cache);
+        }
+    }
+
     public static Entry find(Context c, String sourceKey, String id) {
         String want = keyOf(sourceKey, id);
         for (Entry e : list(c)) {
@@ -122,40 +176,64 @@ public final class History {
 
     /** Stores the position of one title, newest first. */
     public static void record(Context c, Entry entry) {
-        if (entry == null || entry.key == null || entry.key.isEmpty()) {
+        if (c == null || entry == null || entry.key == null || entry.key.isEmpty()) {
             return;
         }
-        List<Entry> all = list(c);
-        Entry existing = null;
-        for (Entry e : all) {
-            if (e.key.equals(entry.key)) {
-                existing = e;
-                break;
+        final Context app = appContext(c);
+        final List<Entry> snapshot;
+        synchronized (LOCK) {
+            if (cache == null) {
+                cache = loadFromPrefs(app);
             }
+            for (int i = cache.size() - 1; i >= 0; i--) {
+                if (cache.get(i).key.equals(entry.key)) {
+                    cache.remove(i);
+                }
+            }
+            entry.updatedAt = System.currentTimeMillis();
+            cache.add(0, copyEntry(entry));
+            while (cache.size() > MAX) {
+                cache.remove(cache.size() - 1);
+            }
+            snapshot = copyList(cache);
         }
-        if (existing != null) {
-            all.remove(existing);
-        }
-        entry.updatedAt = System.currentTimeMillis();
-        all.add(0, entry);
-        while (all.size() > MAX) {
-            all.remove(all.size() - 1);
-        }
-        save(c, all);
+        AppExecutors.disk().execute(() -> save(app, snapshot));
     }
 
     public static void remove(Context c, String key) {
-        List<Entry> all = list(c);
-        for (int i = all.size() - 1; i >= 0; i--) {
-            if (all.get(i).key.equals(key)) {
-                all.remove(i);
-            }
+        if (c == null || key == null) {
+            return;
         }
-        save(c, all);
+        final Context app = appContext(c);
+        final List<Entry> snapshot;
+        synchronized (LOCK) {
+            if (cache == null) {
+                cache = loadFromPrefs(app);
+            }
+            boolean removed = false;
+            for (int i = cache.size() - 1; i >= 0; i--) {
+                if (cache.get(i).key.equals(key)) {
+                    cache.remove(i);
+                    removed = true;
+                }
+            }
+            if (!removed) {
+                return;
+            }
+            snapshot = copyList(cache);
+        }
+        AppExecutors.disk().execute(() -> save(app, snapshot));
     }
 
     public static void clear(Context c) {
-        prefs(c).edit().remove(KEY).apply();
+        if (c == null) {
+            return;
+        }
+        final Context app = appContext(c);
+        synchronized (LOCK) {
+            cache = new ArrayList<>();
+        }
+        AppExecutors.disk().execute(() -> prefs(app).edit().remove(KEY).apply());
     }
 
     private static void save(Context c, List<Entry> all) {

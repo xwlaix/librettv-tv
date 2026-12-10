@@ -3,11 +3,6 @@ package com.gathin.librettv;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -16,16 +11,15 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.zip.GZIPInputStream;
 
-/** Talks to the Mac CMS collectors of {@link Sources}. */
+/** Talks to the Mac CMS collectors of {@link Sources}, directly or through the LibreTV instance. */
 public final class Api {
 
     public static final String UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     + "Chrome/122.0.0.0 Safari/537.36";
 
-    private static final int TIMEOUT_MS = 12000;
+    private static final String JSON_ACCEPT = "application/json, text/plain, */*";
 
     public static final class Movie {
         public String id = "";
@@ -45,6 +39,90 @@ public final class Api {
         public int typeId = 0;
         /** The group the category belongs to, as the collector reports it in {@code type_id_1}. */
         public int parentTypeId = 0;
+        public final List<Movie> mirrors = new ArrayList<>();
+    }
+
+    private static final int MAX_ENCODED_MIRRORS = 25;
+
+    public static String normalizeTitle(String s) {
+        return s == null ? "" : s.replaceAll("[\\s\\p{P}\\p{S}]", "").toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** Encodes up to {@value #MAX_ENCODED_MIRRORS} mirror entries into a compact JSON array for Intent passing. */
+    public static String encodeMirrors(List<Movie> list) {
+        if (list == null || list.isEmpty()) {
+            return "";
+        }
+        try {
+            JSONArray arr = new JSONArray();
+            for (Movie m : list) {
+                if (m == null) {
+                    continue;
+                }
+                if (arr.length() >= MAX_ENCODED_MIRRORS) {
+                    break;
+                }
+                JSONObject o = new JSONObject();
+                o.put("id", nonNull(m.id));
+                o.put("name", nonNull(m.name));
+                o.put("pic", nonNull(m.pic));
+                o.put("content", nonNull(m.content));
+                o.put("year", nonNull(m.year));
+                o.put("area", nonNull(m.area));
+                o.put("type", nonNull(m.type));
+                o.put("remarks", nonNull(m.remarks));
+                o.put("playUrl", nonNull(m.playUrl));
+                o.put("playFrom", nonNull(m.playFrom));
+                o.put("sourceKey", nonNull(m.sourceKey));
+                o.put("sourceName", nonNull(m.sourceName));
+                arr.put(o);
+            }
+            return arr.length() == 0 ? "" : arr.toString();
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    /** Decodes a mirror list previously produced by {@link #encodeMirrors(List)}. */
+    public static List<Movie> decodeMirrors(String json) {
+        List<Movie> out = new ArrayList<>();
+        if (json == null || json.isEmpty()) {
+            return out;
+        }
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) {
+                    continue;
+                }
+                Movie m = new Movie();
+                m.id = optStr(o, "id");
+                m.name = optStr(o, "name");
+                m.pic = optStr(o, "pic");
+                m.content = optStr(o, "content");
+                m.year = optStr(o, "year");
+                m.area = optStr(o, "area");
+                m.type = optStr(o, "type");
+                m.remarks = optStr(o, "remarks");
+                m.playUrl = optStr(o, "playUrl");
+                m.playFrom = optStr(o, "playFrom");
+                m.sourceKey = optStr(o, "sourceKey");
+                m.sourceName = optStr(o, "sourceName");
+                out.add(m);
+            }
+        } catch (Exception ignored) {
+            return new ArrayList<>();
+        }
+        return out;
+    }
+
+    private static String nonNull(String s) {
+        return s == null ? "" : s;
+    }
+
+    private static String optStr(JSONObject o, String key) {
+        return o.isNull(key) ? "" : o.optString(key, "");
     }
 
     /** One entry of a collector's category tree. */
@@ -67,6 +145,10 @@ public final class Api {
         public int total = 0;
         /** The collector could not be reached, as opposed to having nothing to show. */
         public boolean failed;
+        /** What went wrong when the request never got an answer, empty otherwise. */
+        public String error = "";
+        /** The HTTP status the collector (or the instance on its behalf) answered with. */
+        public int httpCode;
     }
 
     public static List<Movie> search(Sources.Source s, String keyword) {
@@ -104,24 +186,12 @@ public final class Api {
      */
     public static List<Category> classes(Sources.Source s) {
         List<Category> out = new ArrayList<>();
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(s.api + "/api.php/provide/vod/?ac=list").openConnection();
-            conn.setConnectTimeout(TIMEOUT_MS);
-            conn.setReadTimeout(TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", UA);
-            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
-            conn.setRequestProperty("Referer", s.origin() + "/");
-            conn.setRequestProperty("Accept-Encoding", "gzip");
-            if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+            Server.Resp r = Server.fetch(s.vodUrl("ac=list"), s.origin() + "/", JSON_ACCEPT);
+            if (!r.ok()) {
                 return out;
             }
-            InputStream in = conn.getInputStream();
-            if ("gzip".equalsIgnoreCase(conn.getContentEncoding())) {
-                in = new GZIPInputStream(in);
-            }
-            JSONObject obj = new JSONObject(readAll(in));
+            JSONObject obj = new JSONObject(r.body);
             JSONArray arr = obj.optJSONArray("class");
             if (arr == null) {
                 return out;
@@ -142,10 +212,6 @@ public final class Api {
             fillParentNames(out);
         } catch (Exception e) {
             // A collector that cannot be reached simply has no categories.
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
         }
         return out;
     }
@@ -169,29 +235,39 @@ public final class Api {
      * belong to which group, so the whole tree costs one request per category.
      */
     public static void resolveParents(Sources.Source s, List<Category> cats) {
-        ExecutorService es = Executors.newFixedThreadPool(4);
-        List<Future<Integer>> futures = new ArrayList<>();
-        for (final Category c : cats) {
-            futures.add(es.submit(() -> {
-                Page p = categoryPage(s, c.typeId, 1);
-                for (Movie m : p.items) {
-                    if (m.parentTypeId > 0 && m.parentTypeId != c.typeId) {
-                        return m.parentTypeId;
-                    }
-                }
-                return 0;
-            }));
+        if (s == null || cats == null || cats.isEmpty()) {
+            return;
         }
-        es.shutdown();
-        for (int i = 0; i < cats.size() && i < futures.size(); i++) {
-            try {
-                int parent = futures.get(i).get();
-                if (parent > 0) {
-                    cats.get(i).typePid = parent;
-                }
-            } catch (Exception ignored) {
-                // A category the collector would not answer for stays a top level one.
+        ExecutorService es = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<Integer>> futures = new ArrayList<>();
+            for (final Category c : cats) {
+                futures.add(es.submit(() -> {
+                    Page p = categoryPage(s, c.typeId, 1);
+                    for (Movie m : p.items) {
+                        if (m.parentTypeId > 0 && m.parentTypeId != c.typeId) {
+                            return m.parentTypeId;
+                        }
+                    }
+                    return 0;
+                }));
             }
+            es.shutdown();
+            for (int i = 0; i < cats.size() && i < futures.size(); i++) {
+                try {
+                    int parent = futures.get(i).get(15, java.util.concurrent.TimeUnit.SECONDS);
+                    if (parent > 0) {
+                        cats.get(i).typePid = parent;
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (Exception ignored) {
+                    // A category the collector would not answer for stays a top level one.
+                }
+            }
+        } finally {
+            es.shutdownNow();
         }
         fillParentNames(cats);
     }
@@ -252,28 +328,20 @@ public final class Api {
         Page page = new Page();
         page.page = pg;
         List<Movie> out = page.items;
-        String url = s.api + "/api.php/provide/vod/?ac=videolist" + extra + "&pg=" + pg;
-        HttpURLConnection conn = null;
+        String url = s.vodUrl("ac=videolist" + extra + "&pg=" + pg);
         try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(TIMEOUT_MS);
-            conn.setReadTimeout(TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", UA);
-            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
-            conn.setRequestProperty("Referer", s.origin() + "/");
-            conn.setRequestProperty("Accept-Encoding", "gzip");
-
-            int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) {
+            Server.Resp r = Server.fetch(url, s.origin() + "/", JSON_ACCEPT);
+            page.httpCode = r.code;
+            if (r.error != null) {
+                page.failed = true;
+                page.error = r.error;
+                return page;
+            }
+            if (r.code < 200 || r.code >= 300) {
                 page.failed = true;
                 return page;
             }
-            InputStream in = conn.getInputStream();
-            if ("gzip".equalsIgnoreCase(conn.getContentEncoding())) {
-                in = new GZIPInputStream(in);
-            }
-            JSONObject obj = new JSONObject(readAll(in));
+            JSONObject obj = new JSONObject(r.body);
             page.page = num(obj.optString("page"), pg);
             page.pageCount = num(obj.optString("pagecount"), 1);
             page.total = num(obj.optString("total"), 0);
@@ -309,10 +377,6 @@ public final class Api {
         } catch (Exception e) {
             // A dead or slow collector must not take the whole search down.
             page.failed = true;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
         }
         return page;
     }
@@ -323,17 +387,6 @@ public final class Api {
         } catch (NumberFormatException e) {
             return fallback;
         }
-    }
-
-    private static String readAll(InputStream in) throws Exception {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) {
-            bos.write(buf, 0, n);
-        }
-        in.close();
-        return new String(bos.toByteArray(), "UTF-8");
     }
 
     /** One play line of a Mac CMS title: {@code vod_play_from} name plus its episodes. */
@@ -388,21 +441,12 @@ public final class Api {
         if (url == null || url.isEmpty() || looksLikeMedia(url)) {
             return url;
         }
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(TIMEOUT_MS);
-            conn.setReadTimeout(TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", UA);
-            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*");
-            if (referer != null && !referer.isEmpty()) {
-                conn.setRequestProperty("Referer", referer);
-            }
-            if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) {
+            Server.Resp r = Server.fetch(url, referer, "text/html,application/xhtml+xml,*/*");
+            if (!r.ok()) {
                 return null;
             }
-            String html = readAll(conn.getInputStream());
+            String html = r.body;
             java.util.regex.Matcher m = java.util.regex.Pattern
                     .compile("https?://[^\"'<>\\\\\\s]+\\.m3u8[^\"'<>\\\\\\s]*").matcher(html);
             if (m.find()) {
@@ -416,10 +460,6 @@ public final class Api {
             return null;
         } catch (Exception e) {
             return null;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
         }
     }
 }

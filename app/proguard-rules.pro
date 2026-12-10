@@ -1,3 +1,2 @@
-# Media3 keeps its own rules; nothing here is reflected at runtime except the default keep rules.
--keep class androidx.media3.** { *; }
+# Media3 AAR bundles its own consumer proguard rules; avoid overly broad keep rules here.
 -dontwarn androidx.media3.**

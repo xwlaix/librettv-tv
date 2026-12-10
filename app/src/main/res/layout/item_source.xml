@@ -44,6 +44,5 @@
         android:maxLines="1"
         android:focusable="true"
         android:focusableInTouchMode="false"
-        android:background="@drawable/bg_toggle"
-        android:nextFocusRight="@+id/results" />
+        android:background="@drawable/bg_toggle" />
 </LinearLayout>
