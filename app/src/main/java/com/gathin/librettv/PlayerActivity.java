@@ -583,7 +583,8 @@ public class PlayerActivity extends AppCompatActivity {
             }
             return true;
         }
-        if (isLive && channelUrls.length > 1) {
+        if (isLive && channelUrls.length > 1
+                && (errorBox == null || errorBox.getVisibility() != View.VISIBLE)) {
             if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_DPAD_UP) {
                 if (event.getRepeatCount() == 0) {
                     int base = channelIndex < 0 ? -1 : channelIndex;

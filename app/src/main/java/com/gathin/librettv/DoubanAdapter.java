@@ -20,7 +20,7 @@ final class DoubanAdapter extends RecyclerView.Adapter<DoubanAdapter.VH> {
     interface Host {
         void onOpenDoubanItem(DoubanApi.Item item);
 
-        int gridUpTarget();
+        int gridUpTarget(int position);
 
         boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event);
     }
@@ -35,6 +35,15 @@ final class DoubanAdapter extends RecyclerView.Adapter<DoubanAdapter.VH> {
     void setItems(List<DoubanApi.Item> items) {
         this.items = items == null ? new ArrayList<>() : new ArrayList<>(items);
         notifyDataSetChanged();
+    }
+
+    void appendItems(List<DoubanApi.Item> more) {
+        if (more == null || more.isEmpty()) {
+            return;
+        }
+        int start = items.size();
+        items.addAll(more);
+        notifyItemRangeInserted(start, more.size());
     }
 
     @NonNull
@@ -68,7 +77,7 @@ final class DoubanAdapter extends RecyclerView.Adapter<DoubanAdapter.VH> {
 
         ImageLoader.load(holder.poster, item.cover, DoubanApi.REFERER);
         holder.itemView.setOnClickListener(v -> host.onOpenDoubanItem(item));
-        holder.itemView.setNextFocusUpId(host.gridUpTarget());
+        holder.itemView.setNextFocusUpId(host.gridUpTarget(position));
         holder.itemView.setOnKeyListener((v, keyCode, event) ->
                 host.onGridKey(holder, getItemCount(), keyCode, event));
     }

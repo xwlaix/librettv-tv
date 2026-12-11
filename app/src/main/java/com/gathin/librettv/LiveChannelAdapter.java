@@ -23,7 +23,7 @@ final class LiveChannelAdapter extends RecyclerView.Adapter<LiveChannelAdapter.V
 
         void onPlayChannel(List<LiveSources.Channel> visibleItems, int position);
 
-        int gridUpTarget();
+        int gridUpTarget(int position);
 
         boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event);
     }
@@ -65,7 +65,7 @@ final class LiveChannelAdapter extends RecyclerView.Adapter<LiveChannelAdapter.V
             bindFavoriteButton(holder.favBtn, host.isLiveFavorite(c.url));
         });
 
-        int upTarget = host.gridUpTarget();
+        int upTarget = host.gridUpTarget(position);
         holder.itemView.setNextFocusUpId(upTarget);
         holder.itemView.setNextFocusRightId(R.id.fav_btn);
         holder.favBtn.setNextFocusUpId(upTarget);

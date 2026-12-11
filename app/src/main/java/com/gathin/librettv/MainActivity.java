@@ -14,6 +14,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -81,7 +82,7 @@ public class MainActivity extends AppCompatActivity {
     private GridLayoutManager grid;
     private Button moreBtn;
     private Button clearBtn;
-    private Button sourcesBtn;
+    private ImageButton sourcesBtn;
     private View topBar;
     private View tabBarScroll;
     private LinearLayout tabBar;
@@ -107,6 +108,8 @@ public class MainActivity extends AppCompatActivity {
 
     private LanHelperServer lanServer;
     private Dialog scanDialog;
+    private int drawerReturnGridPos = RecyclerView.NO_POSITION;
+    private View drawerReturnView;
 
     /** The collector the right-hand panel is narrowed down to; null means all enabled ones. */
     private Sources.Source selected;
@@ -204,42 +207,42 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onSelect(Sources.Source s) {
-                closeDrawer();
+                closeDrawer(false);
                 openedFromDouban = false;
                 selectSource(s);
             }
 
             @Override
             public void onOpenDouban() {
-                closeDrawer();
+                closeDrawer(false);
                 openedFromDouban = false;
                 openDouban(true);
             }
 
             @Override
             public void onOpenLive() {
-                closeDrawer();
+                closeDrawer(false);
                 openedFromDouban = false;
                 openLive();
             }
 
             @Override
             public void onOpenHistory() {
-                closeDrawer();
+                closeDrawer(false);
                 openedFromDouban = false;
                 openHistory();
             }
 
             @Override
             public void onOpenCategories() {
-                closeDrawer();
+                closeDrawer(false);
                 openedFromDouban = false;
                 openCategories();
             }
 
             @Override
             public void onOpenScanHelper() {
-                closeDrawer();
+                closeDrawer(false);
                 openScanHelper();
             }
 
@@ -255,16 +258,24 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onCloseDrawer() {
-                closeDrawer();
+                closeDrawer(true);
             }
         });
         sourceList = findViewById(R.id.sources);
         sourceList.setLayoutManager(new LinearLayoutManager(this));
+        sourceList.setItemAnimator(null);
         sourceList.setAdapter(sourceAdapter);
         sourceAdapter.attach(sourceList);
 
         sourcesBtn.setOnClickListener(v -> toggleDrawer());
-        dim.setOnClickListener(v -> closeDrawer());
+        sourcesBtn.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN
+                    && (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                return true;
+            }
+            return false;
+        });
+        dim.setOnClickListener(v -> closeDrawer(true));
 
         posterAdapter = new PosterAdapter(new PosterAdapter.Host() {
             @Override
@@ -278,8 +289,8 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
-            public int gridUpTarget() {
-                return MainActivity.this.gridUpTarget();
+            public int gridUpTarget(int position) {
+                return MainActivity.this.gridUpTargetFor(position);
             }
 
             @Override
@@ -299,8 +310,8 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
-            public int gridUpTarget() {
-                return MainActivity.this.gridUpTarget();
+            public int gridUpTarget(int position) {
+                return MainActivity.this.gridUpTargetFor(position);
             }
 
             @Override
@@ -315,8 +326,8 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
-            public int gridUpTarget() {
-                return MainActivity.this.gridUpTarget();
+            public int gridUpTarget(int position) {
+                return MainActivity.this.gridUpTargetFor(position);
             }
 
             @Override
@@ -338,8 +349,8 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
-            public int gridUpTarget() {
-                return MainActivity.this.gridUpTarget();
+            public int gridUpTarget(int position) {
+                return MainActivity.this.gridUpTargetFor(position);
             }
 
             @Override
@@ -371,8 +382,8 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
-            public int gridUpTarget() {
-                return MainActivity.this.gridUpTarget();
+            public int gridUpTarget(int position) {
+                return MainActivity.this.gridUpTargetFor(position);
             }
 
             @Override
@@ -382,6 +393,7 @@ public class MainActivity extends AppCompatActivity {
         });
         grid = new GridLayoutManager(this, 3);
         results.setLayoutManager(grid);
+        results.setItemAnimator(null);
         results.setAdapter(doubanAdapter);
         // The column count follows the width, including after a rotation: the first layout pass
         // can still be the one from before the screen turned.
@@ -399,22 +411,7 @@ public class MainActivity extends AppCompatActivity {
                 int total = grid.getItemCount();
                 int lastVisible = grid.findLastVisibleItemPosition();
                 int span = Math.max(1, grid.getSpanCount());
-                if (total <= 0 || lastVisible < total - span * 2) {
-                    return;
-                }
-                if (panel == Panel.DOUBAN) {
-                    if (!doubanLoading && Boolean.TRUE.equals(doubanHasMoreMap.get(doubanTab))) {
-                        loadDouban(doubanTab, false, true);
-                    }
-                    return;
-                }
-                if (loadingMore || browseSource == null) {
-                    return;
-                }
-                boolean pagingMode = panel == Panel.CATEGORY_VIDEOS || (panel == Panel.SHELF && selected != null);
-                if (pagingMode && browsePage < browsePageCount) {
-                    loadMore();
-                }
+                maybeTriggerPaging(lastVisible, total, span);
             }
         });
 
@@ -448,6 +445,9 @@ public class MainActivity extends AppCompatActivity {
                 if (keyCode == KeyEvent.KEYCODE_BACK) {
                     imeOpen = false;
                     return false;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    return true;
                 }
                 if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                     // focusSearch only resolves the target, it does not move the focus.
@@ -491,20 +491,39 @@ public class MainActivity extends AppCompatActivity {
         Button allOn = findViewById(R.id.all_on);
         allOn.setOnClickListener(v -> {
             Prefs.setAll(this, true);
-            sourceAdapter.refresh();
+            sourceAdapter.rebind();
             updateSourceCount();
             if (panel == Panel.SHELF) {
                 runSearch(query);
             }
         });
+        allOn.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                    closeDrawer(true);
+                    return true;
+                }
+            }
+            return false;
+        });
         Button allOff = findViewById(R.id.all_off);
         allOff.setOnClickListener(v -> {
             Prefs.setAll(this, false);
-            sourceAdapter.refresh();
+            sourceAdapter.rebind();
             updateSourceCount();
             if (panel == Panel.SHELF) {
                 runSearch(query);
             }
+        });
+        allOff.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN
+                    && (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                return true;
+            }
+            return false;
         });
 
         updateSourceCount();
@@ -558,9 +577,6 @@ public class MainActivity extends AppCompatActivity {
     /** Puts the D-pad on the result grid, away from the search field. */
     private void focusGrid() {
         search.setFocusableInTouchMode(false);
-        results.setFocusable(true);
-        results.setFocusableInTouchMode(true);
-        results.requestFocus();
         focusFirstCell(0);
     }
 
@@ -568,12 +584,19 @@ public class MainActivity extends AppCompatActivity {
      * A freshly filled grid has no cells yet, so the first one is grabbed once the layout ran.
      */
     private void focusFirstCell(int delayMs) {
+        if (results == null || results.getAdapter() == null || results.getAdapter().getItemCount() == 0) {
+            return;
+        }
         RecyclerView.ViewHolder vh = results.findViewHolderForAdapterPosition(0);
         if (vh != null) {
             vh.itemView.requestFocus();
             return;
         }
         results.postDelayed(() -> {
+            if (isFinishing() || isDestroyed() || results.getAdapter() == null
+                    || results.getAdapter().getItemCount() == 0) {
+                return;
+            }
             RecyclerView.ViewHolder first = results.findViewHolderForAdapterPosition(0);
             if (first != null) {
                 first.itemView.requestFocus();
@@ -583,12 +606,12 @@ public class MainActivity extends AppCompatActivity {
 
     /** Puts the D-pad on the collector list, always at its first row. */
     private void focusSourceList() {
+        sourceList.scrollToPosition(0);
         RecyclerView.ViewHolder vh = sourceList.findViewHolderForAdapterPosition(0);
         if (vh != null) {
             vh.itemView.requestFocus();
             return;
         }
-        sourceList.scrollToPosition(0);
         sourceList.postDelayed(() -> {
             RecyclerView.ViewHolder top = sourceList.findViewHolderForAdapterPosition(0);
             if (top != null) {
@@ -613,6 +636,16 @@ public class MainActivity extends AppCompatActivity {
             focusSourceList();
             return;
         }
+        drawerReturnGridPos = RecyclerView.NO_POSITION;
+        drawerReturnView = null;
+        if (results != null && results.hasFocus()) {
+            View focusedChild = results.getFocusedChild();
+            if (focusedChild != null) {
+                drawerReturnGridPos = results.getChildAdapterPosition(focusedChild);
+            }
+        } else {
+            drawerReturnView = getCurrentFocus();
+        }
         drawerOpen = true;
         dim.setVisibility(View.VISIBLE);
         drawer.setVisibility(View.VISIBLE);
@@ -622,13 +655,35 @@ public class MainActivity extends AppCompatActivity {
     }
 
     void closeDrawer() {
+        closeDrawer(true);
+    }
+
+    private void closeDrawer(boolean restoreFocus) {
         if (!drawerOpen) {
             return;
         }
+        int savedGridPos = drawerReturnGridPos;
+        View savedView = drawerReturnView;
+        drawerReturnGridPos = RecyclerView.NO_POSITION;
+        drawerReturnView = null;
         drawerOpen = false;
         dim.setVisibility(View.GONE);
         drawer.setVisibility(View.GONE);
         setBehindFocusable(true);
+        if (!restoreFocus) {
+            return;
+        }
+        if (savedGridPos != RecyclerView.NO_POSITION
+                && results != null && results.getAdapter() != null
+                && savedGridPos < results.getAdapter().getItemCount()) {
+            focusGridPosition(savedGridPos);
+            return;
+        }
+        if (savedView != null && savedView.isAttachedToWindow()
+                && savedView.getVisibility() == View.VISIBLE && savedView.isFocusable()) {
+            savedView.requestFocus();
+            return;
+        }
         focusGrid();
     }
 
@@ -644,15 +699,77 @@ public class MainActivity extends AppCompatActivity {
         grid.setSpanCount(panel == Panel.LIVE ? 1 : calcPosterSpanCount());
     }
 
-    /** Opens the right-hand drawer only when DPAD_RIGHT is pressed on the rightmost column or last item. */
+    private void focusGridPosition(int position) {
+        if (results == null || position < 0) {
+            return;
+        }
+        RecyclerView.ViewHolder vh = results.findViewHolderForAdapterPosition(position);
+        if (vh != null) {
+            vh.itemView.requestFocus();
+            return;
+        }
+        results.scrollToPosition(position);
+        results.post(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            RecyclerView.ViewHolder target = results.findViewHolderForAdapterPosition(position);
+            if (target != null) {
+                target.itemView.requestFocus();
+            }
+        });
+    }
+
+    private void maybeTriggerPaging(int anchorPos, int total, int span) {
+        if (total <= 0 || anchorPos < total - span * 2) {
+            return;
+        }
+        if (panel == Panel.DOUBAN) {
+            if (!doubanLoading && Boolean.TRUE.equals(doubanHasMoreMap.get(doubanTab))) {
+                loadDouban(doubanTab, false, true);
+            }
+            return;
+        }
+        if (loadingMore || browseSource == null) {
+            return;
+        }
+        boolean pagingMode = panel == Panel.CATEGORY_VIDEOS || (panel == Panel.SHELF && selected != null);
+        if (pagingMode && browsePage < browsePageCount) {
+            loadMore();
+        }
+    }
+
+    /** Opens the right-hand drawer at the right edge and prevents DPAD_DOWN from wrapping back to the search bar. */
     boolean handleGridRightEdgeKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event) {
-        if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
-            int span = Math.max(1, grid.getSpanCount());
-            int pos = holder.getBindingAdapterPosition();
+        if (event.getAction() != KeyEvent.ACTION_DOWN) {
+            return false;
+        }
+        int span = Math.max(1, grid.getSpanCount());
+        int pos = holder.getBindingAdapterPosition();
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
             boolean atRightEdge = pos != RecyclerView.NO_POSITION
                     && ((pos + 1) % span == 0 || pos == itemCount - 1);
             if (atRightEdge) {
                 openDrawer();
+                return true;
+            }
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            maybeTriggerPaging(pos, itemCount, span);
+            if (pos != RecyclerView.NO_POSITION && itemCount > 0) {
+                int nextPos = pos + span;
+                if (nextPos < itemCount) {
+                    focusGridPosition(nextPos);
+                } else {
+                    int lastRowStart = ((itemCount - 1) / span) * span;
+                    if (pos < lastRowStart) {
+                        focusGridPosition(itemCount - 1);
+                    }
+                }
+                return true;
+            }
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+            if (pos != RecyclerView.NO_POSITION && pos >= span) {
+                focusGridPosition(pos - span);
                 return true;
             }
         }
@@ -673,7 +790,7 @@ public class MainActivity extends AppCompatActivity {
                 tabBar.getChildAt(i).setFocusable(enabled);
             }
         }
-        results.setFocusable(enabled);
+        results.setFocusable(false);
         results.setDescendantFocusability(enabled
                 ? ViewGroup.FOCUS_AFTER_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
     }
@@ -687,13 +804,26 @@ public class MainActivity extends AppCompatActivity {
         return super.onKeyDown(keyCode, event);
     }
 
-    /** While paging, up from the grid should land on the tab bar, load-more or clear button. */
+    /** Only the first row of the grid jumps up to the tab bar, load-more, or search bar. */
     private void updateGridFocusTarget() {
         int up = gridUpTarget();
+        int span = Math.max(1, grid != null ? grid.getSpanCount() : 1);
         results.setNextFocusUpId(up);
         for (int i = 0; i < results.getChildCount(); i++) {
-            results.getChildAt(i).setNextFocusUpId(up);
+            View child = results.getChildAt(i);
+            int pos = results.getChildAdapterPosition(child);
+            int target = (pos >= 0 && pos < span) ? up : View.NO_ID;
+            child.setNextFocusUpId(target);
+            View favBtn = child.findViewById(R.id.fav_btn);
+            if (favBtn != null) {
+                favBtn.setNextFocusUpId(target);
+            }
         }
+    }
+
+    int gridUpTargetFor(int position) {
+        int span = Math.max(1, grid != null ? grid.getSpanCount() : 1);
+        return (position >= 0 && position < span) ? gridUpTarget() : View.NO_ID;
     }
 
     int gridUpTarget() {
@@ -745,7 +875,7 @@ public class MainActivity extends AppCompatActivity {
             text += "\n" + instanceNote;
         }
         sourceCount.setText(text);
-        sourcesBtn.setText("采集源 " + on + "/" + Sources.ALL.size());
+        sourcesBtn.setContentDescription("采集源 " + on + "/" + Sources.ALL.size());
     }
 
     // ---------------------------------------------------------------- instance
@@ -816,7 +946,26 @@ public class MainActivity extends AppCompatActivity {
                 }
                 instanceNote = note.toString();
                 Prefs.sync(this);
+                int drawerFocusPos = RecyclerView.NO_POSITION;
+                if (drawerOpen && sourceList.hasFocus()) {
+                    View focusedRow = sourceList.getFocusedChild();
+                    if (focusedRow != null) {
+                        drawerFocusPos = sourceList.getChildAdapterPosition(focusedRow);
+                    }
+                }
                 sourceAdapter.refresh();
+                if (drawerFocusPos != RecyclerView.NO_POSITION) {
+                    final int restorePos = Math.min(drawerFocusPos, Math.max(0, sourceAdapter.getItemCount() - 1));
+                    sourceList.post(() -> {
+                        if (!drawerOpen || isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        RecyclerView.ViewHolder vh = sourceList.findViewHolderForAdapterPosition(restorePos);
+                        if (vh != null) {
+                            vh.itemView.requestFocus();
+                        }
+                    });
+                }
                 updateSourceCount();
                 String nextSignature = sourceSignature();
                 boolean firstLoad = !initialLoaded;
@@ -1004,17 +1153,19 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(2), dp(4), dp(2), dp(4));
+        row.setPadding(dp(2), dp(2), dp(2), dp(2));
 
-        Bitmap qr = QrCodeUtil.generate(helperUrl, dp(176));
+        int qrSize = Math.min(dp(176), Math.max(dp(110),
+                Math.round(getResources().getDisplayMetrics().heightPixels * 0.30f)));
+        Bitmap qr = QrCodeUtil.generate(helperUrl, qrSize);
         if (qr != null) {
             LinearLayout qrFrame = new LinearLayout(this);
             qrFrame.setBackgroundResource(R.drawable.bg_qr_frame);
-            int qrPad = dp(10);
+            int qrPad = dp(8);
             qrFrame.setPadding(qrPad, qrPad, qrPad, qrPad);
             ImageView iv = new ImageView(this);
             iv.setImageBitmap(qr);
-            qrFrame.addView(iv, new LinearLayout.LayoutParams(dp(176), dp(176)));
+            qrFrame.addView(iv, new LinearLayout.LayoutParams(qrSize, qrSize));
             row.addView(qrFrame, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
@@ -1136,11 +1287,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void renderDoubanTabs() {
+        boolean tabHadFocus = tabBar != null && tabBar.hasFocus();
         tabBar.removeAllViews();
         DoubanApi.Tab[] tabs = DoubanApi.Tab.values();
+        Button activeBtn = null;
         for (int i = 0; i < tabs.length; i++) {
             final DoubanApi.Tab t = tabs[i];
-            Button btn = makeTabButton(View.generateViewId(), t.label, t == doubanTab);
+            boolean active = t == doubanTab;
+            Button btn = makeTabButton(View.generateViewId(), t.label, active);
+            if (active) {
+                activeBtn = btn;
+            }
             btn.setOnClickListener(v -> {
                 if (doubanTab == t && doubanCache.containsKey(t)) {
                     return;
@@ -1152,7 +1309,39 @@ public class MainActivity extends AppCompatActivity {
             tabBar.addView(btn);
         }
         tabBarScroll.setVisibility(View.VISIBLE);
+        attachTabEdgeGuards();
         updateGridFocusTarget();
+        if (tabHadFocus && activeBtn != null) {
+            activeBtn.requestFocus();
+        }
+    }
+
+    private void attachTabEdgeGuards() {
+        if (tabBar == null) {
+            return;
+        }
+        final int count = tabBar.getChildCount();
+        for (int i = 0; i < count; i++) {
+            final int index = i;
+            tabBar.getChildAt(i).setOnKeyListener((v, keyCode, event) -> {
+                if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                    return false;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && index == 0) {
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && index == count - 1) {
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    if (results == null || results.getAdapter() == null
+                            || results.getAdapter().getItemCount() == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            });
+        }
     }
 
     private void loadDouban(DoubanApi.Tab tab, boolean fallbackToShelfOnFail, boolean loadMore) {
@@ -1189,16 +1378,23 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 List<DoubanApi.Item> combined = new ArrayList<>();
-                if (start > 0 && cached != null) {
+                boolean append = start > 0 && cached != null;
+                if (append) {
                     combined.addAll(cached);
                 }
                 combined.addAll(fetched);
                 doubanCache.put(tab, combined);
                 doubanHasMoreMap.put(tab, fetched.size() >= DOUBAN_PAGE_SIZE);
-                doubanAdapter.setItems(combined);
-                status.setText("豆瓣 · " + tab.label + " · 已显示 " + combined.size() + " 部（点海报一键全网找片）");
-                updateGridFocusTarget();
-                focusGridIfInitial();
+                if (append) {
+                    doubanAdapter.appendItems(fetched);
+                    status.setText("豆瓣 · " + tab.label + " · 已显示 " + combined.size() + " 部（点海报一键全网找片）");
+                    updateGridFocusTarget();
+                } else {
+                    doubanAdapter.setItems(combined);
+                    status.setText("豆瓣 · " + tab.label + " · 已显示 " + combined.size() + " 部（点海报一键全网找片）");
+                    updateGridFocusTarget();
+                    focusGridIfInitial();
+                }
             });
         });
     }
@@ -1262,13 +1458,27 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void renderLiveTabs() {
+        boolean tabHadFocus = tabBar != null && tabBar.hasFocus();
+        View focusedTab = tabBar != null ? tabBar.findFocus() : null;
+        String focusedTabText = (focusedTab instanceof Button) ? ((Button) focusedTab).getText().toString() : null;
         tabBar.removeAllViews();
+        Button matchedFocusBtn = null;
+        Button activeGroupBtn = null;
+        Button activeSourceBtn = null;
         List<LiveSources.LiveSource> sources = LiveSources.ALL;
         if (sources.size() > 1) {
             for (int i = 0; i < sources.size(); i++) {
                 final int idx = i;
                 LiveSources.LiveSource src = sources.get(i);
-                Button btn = makeTabButton(View.generateViewId(), "源:" + src.name, i == liveSourceIndex);
+                String label = "源:" + src.name;
+                boolean active = i == liveSourceIndex;
+                Button btn = makeTabButton(View.generateViewId(), label, active);
+                if (active) {
+                    activeSourceBtn = btn;
+                }
+                if (label.equals(focusedTabText)) {
+                    matchedFocusBtn = btn;
+                }
                 btn.setOnClickListener(v -> {
                     if (liveSourceIndex == idx) {
                         return;
@@ -1290,7 +1500,14 @@ public class MainActivity extends AppCompatActivity {
             liveGroup = "全部";
         }
         for (final String grp : groups) {
-            Button btn = makeTabButton(View.generateViewId(), grp, grp.equals(liveGroup));
+            boolean active = grp.equals(liveGroup);
+            Button btn = makeTabButton(View.generateViewId(), grp, active);
+            if (active) {
+                activeGroupBtn = btn;
+            }
+            if (grp.equals(focusedTabText)) {
+                matchedFocusBtn = btn;
+            }
             btn.setOnClickListener(v -> {
                 liveGroup = grp;
                 renderLiveTabs();
@@ -1299,7 +1516,15 @@ public class MainActivity extends AppCompatActivity {
             tabBar.addView(btn);
         }
         tabBarScroll.setVisibility(tabBar.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+        attachTabEdgeGuards();
         updateGridFocusTarget();
+        if (tabHadFocus) {
+            Button toFocus = matchedFocusBtn != null ? matchedFocusBtn
+                    : (activeGroupBtn != null ? activeGroupBtn : activeSourceBtn);
+            if (toFocus != null) {
+                toFocus.requestFocus();
+            }
+        }
     }
 
     private void applyLiveFilter() {
@@ -1320,6 +1545,14 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
         }
+        boolean gridHadFocus = results != null && results.hasFocus();
+        int focusedPos = RecyclerView.NO_POSITION;
+        if (gridHadFocus) {
+            View focusedChild = results.getFocusedChild();
+            if (focusedChild != null) {
+                focusedPos = results.getChildAdapterPosition(focusedChild);
+            }
+        }
         liveAdapter.setItems(filtered);
         String srcName = LiveSources.ALL.isEmpty() || liveSourceIndex >= LiveSources.ALL.size()
                 ? "" : LiveSources.ALL.get(liveSourceIndex).name;
@@ -1329,6 +1562,31 @@ public class MainActivity extends AppCompatActivity {
             status.setText("直播 · " + srcName + " · " + liveGroup + " · " + filtered.size() + " 个频道（右键★收藏）");
         }
         updateGridFocusTarget();
+        if (gridHadFocus) {
+            if (!filtered.isEmpty()) {
+                int targetPos = focusedPos == RecyclerView.NO_POSITION
+                        ? 0 : Math.min(focusedPos, filtered.size() - 1);
+                focusGridPosition(targetPos);
+            } else {
+                focusSelectedTab();
+            }
+        }
+    }
+
+    private void focusSelectedTab() {
+        if (tabBar == null) {
+            return;
+        }
+        for (int i = 0; i < tabBar.getChildCount(); i++) {
+            View child = tabBar.getChildAt(i);
+            if (child.isSelected()) {
+                child.requestFocus();
+                return;
+            }
+        }
+        if (tabBar.getChildCount() > 0) {
+            tabBar.getChildAt(0).requestFocus();
+        }
     }
 
     /** Back to the merged or single source shelf. */
@@ -1651,7 +1909,7 @@ public class MainActivity extends AppCompatActivity {
                         for (Api.Movie m : p.items) {
                             add(m);
                         }
-                        posterAdapter.setItems(new ArrayList<>(found.values()));
+                        posterAdapter.syncMerged(new ArrayList<>(found.values()));
                         if (!found.isEmpty()) {
                             focusGridIfInitial();
                         }
@@ -1736,25 +1994,47 @@ public class MainActivity extends AppCompatActivity {
     private void applyPage(Api.Page p, boolean replace) {
         loadingMore = false;
         if (p.failed) {
+            boolean moreHadFocus = moreBtn.hasFocus();
             moreBtn.setVisibility(View.GONE);
             updateGridFocusTarget();
+            if (moreHadFocus && !browsed.isEmpty()) {
+                focusGrid();
+            }
             status.setText(browseLabel + " · 连不上（网络被阻断或站点已下线）"
                     + (p.error.isEmpty() ? "" : " · " + p.error));
             return;
+        }
+        int focusedPos = RecyclerView.NO_POSITION;
+        if (!replace && results != null) {
+            View focusedChild = results.getFocusedChild();
+            if (focusedChild != null) {
+                focusedPos = results.getChildAdapterPosition(focusedChild);
+            }
         }
         if (replace) {
             browsed.clear();
         }
         browsed.addAll(p.items);
+        int trimmed = 0;
         while (browsed.size() > MAX_BROWSE) {
             browsed.remove(0);
+            trimmed++;
         }
         if (p.page > 0) {
             browsePage = p.page;
         }
         browsePageCount = Math.max(1, p.pageCount);
         browseTotal = p.total;
-        posterAdapter.setItems(new ArrayList<>(browsed));
+        if (replace) {
+            posterAdapter.setItems(new ArrayList<>(browsed));
+        } else if (trimmed > 0) {
+            posterAdapter.setItems(new ArrayList<>(browsed));
+            if (focusedPos != RecyclerView.NO_POSITION) {
+                focusGridPosition(Math.max(0, focusedPos - trimmed));
+            }
+        } else {
+            posterAdapter.appendItems(p.items);
+        }
 
         StringBuilder sb = new StringBuilder(browseLabel);
         sb.append(" · 已显示 ").append(browsed.size()).append(" 条");
@@ -1767,18 +2047,22 @@ public class MainActivity extends AppCompatActivity {
         }
         status.setText(sb.toString());
 
+        boolean moreHadFocus = moreBtn.hasFocus();
         moreBtn.setEnabled(true);
         if (browsePage < browsePageCount) {
             moreBtn.setVisibility(View.VISIBLE);
             moreBtn.setText("更多 (" + browsePage + "/" + browsePageCount + ")");
         } else {
             moreBtn.setVisibility(View.GONE);
+            if (moreHadFocus && !browsed.isEmpty()) {
+                focusGrid();
+            }
         }
         updateGridFocusTarget();
         initialFocusDone = true;
 
         View current = getCurrentFocus();
-        if (!imeOpen && !drawerOpen && (current == null || current == search)) {
+        if (replace && !imeOpen && !drawerOpen && (current == null || current == search)) {
             focusGrid();
         }
     }

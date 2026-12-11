@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.util.DisplayMetrics;
+import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -168,7 +169,9 @@ final class TvDialogs {
 
             DisplayMetrics dm = context.getResources().getDisplayMetrics();
             int maxWidth = Math.min(dp(context, widthDp), Math.round(dm.widthPixels * 0.88f));
-            int maxBodyHeight = Math.max(dp(context, 180), Math.round(dm.heightPixels * 0.58f));
+            int screenCap = Math.round(dm.heightPixels * 0.56f);
+            int chromeReserve = dm.heightPixels - dp(context, 225);
+            int maxBodyHeight = Math.max(dp(context, 120), Math.min(screenCap, chromeReserve));
 
             TextView titleView = root.findViewById(R.id.dialog_title);
             TextView subtitleView = root.findViewById(R.id.dialog_subtitle);
@@ -211,9 +214,10 @@ final class TvDialogs {
                 listView = new RecyclerView(context);
                 listView.setClipToPadding(false);
                 listView.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+                listView.setItemAnimator(null);
                 LinearLayoutManager lm = new LinearLayoutManager(context);
                 listView.setLayoutManager(lm);
-                listView.setAdapter(new OptionAdapter(items, selectedIndex, index -> {
+                listView.setAdapter(new OptionAdapter(listView, items, selectedIndex, index -> {
                     dialog.dismiss();
                     if (itemListener != null) {
                         itemListener.onClick(index);
@@ -315,11 +319,13 @@ final class TvDialogs {
     }
 
     private static final class OptionAdapter extends RecyclerView.Adapter<OptionAdapter.VH> {
+        private final RecyclerView list;
         private final String[] labels;
         private final int selectedIndex;
         private final OnItemClick onClick;
 
-        OptionAdapter(String[] labels, int selectedIndex, OnItemClick onClick) {
+        OptionAdapter(RecyclerView list, String[] labels, int selectedIndex, OnItemClick onClick) {
+            this.list = list;
             this.labels = labels;
             this.selectedIndex = selectedIndex;
             this.onClick = onClick;
@@ -346,6 +352,47 @@ final class TvDialogs {
                 int pos = holder.getBindingAdapterPosition();
                 if (pos != RecyclerView.NO_POSITION && onClick != null) {
                     onClick.onClick(pos);
+                }
+            });
+            holder.itemView.setOnKeyListener((v, keyCode, event) -> {
+                if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                    return false;
+                }
+                int pos = holder.getBindingAdapterPosition();
+                if (pos == RecyclerView.NO_POSITION) {
+                    return false;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                    if (pos > 0) {
+                        focusOption(pos - 1);
+                    }
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    if (pos + 1 < getItemCount()) {
+                        focusOption(pos + 1);
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            });
+        }
+
+        private void focusOption(int position) {
+            if (list == null || position < 0 || position >= getItemCount()) {
+                return;
+            }
+            RecyclerView.ViewHolder vh = list.findViewHolderForAdapterPosition(position);
+            if (vh != null) {
+                vh.itemView.requestFocus();
+                return;
+            }
+            list.scrollToPosition(position);
+            list.post(() -> {
+                RecyclerView.ViewHolder target = list.findViewHolderForAdapterPosition(position);
+                if (target != null) {
+                    target.itemView.requestFocus();
                 }
             });
         }

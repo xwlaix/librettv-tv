@@ -20,7 +20,7 @@ final class CategoryAdapter extends RecyclerView.Adapter<CategoryAdapter.VH> {
 
         void onOpenCategory(Api.Category category);
 
-        int gridUpTarget();
+        int gridUpTarget(int position);
 
         boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event);
     }
@@ -56,7 +56,7 @@ final class CategoryAdapter extends RecyclerView.Adapter<CategoryAdapter.VH> {
             holder.parent.setText(c.parentName + " · 子类");
         }
         holder.itemView.setOnClickListener(v -> host.onOpenCategory(c));
-        holder.itemView.setNextFocusUpId(host.gridUpTarget());
+        holder.itemView.setNextFocusUpId(host.gridUpTarget(position));
         holder.itemView.setOnKeyListener((v, keyCode, event) ->
                 host.onGridKey(holder, getItemCount(), keyCode, event));
     }

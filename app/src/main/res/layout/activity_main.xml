@@ -37,8 +37,7 @@
             android:imeOptions="actionSearch"
             android:inputType="text"
             android:singleLine="true"
-            android:focusableInTouchMode="false"
-            android:nextFocusDown="@+id/results" />
+            android:focusableInTouchMode="false" />
 
         <Button
             android:id="@+id/search_btn"
@@ -46,8 +45,7 @@
             android:layout_width="wrap_content"
             android:layout_height="42dp"
             android:layout_marginStart="10dp"
-            android:text="@string/search"
-            android:nextFocusDown="@+id/results" />
+            android:text="@string/search" />
 
         <Button
             android:id="@+id/more_btn"
@@ -59,8 +57,7 @@
             android:minWidth="0dp"
             android:paddingStart="14dp"
             android:paddingEnd="14dp"
-            android:visibility="gone"
-            android:nextFocusDown="@+id/results" />
+            android:visibility="gone" />
 
         <Button
             android:id="@+id/clear_btn"
@@ -72,19 +69,21 @@
             android:minWidth="0dp"
             android:paddingStart="14dp"
             android:paddingEnd="14dp"
-            android:visibility="gone"
-            android:nextFocusDown="@+id/results" />
+            android:visibility="gone" />
 
-        <!-- The collector list lives behind this one button: the shelf gets the whole screen. -->
-        <Button
+        <!-- The collector list lives behind this compact icon button: less visual clutter and less accidental hits. -->
+        <ImageButton
             android:id="@+id/sources_btn"
-            style="@style/LibreTv.Button.Secondary"
-            android:layout_width="wrap_content"
+            android:layout_width="42dp"
             android:layout_height="42dp"
             android:layout_marginStart="10dp"
-            android:text="@string/sources"
-            android:minWidth="96dp"
-            android:nextFocusDown="@+id/results" />
+            android:background="@drawable/bg_btn_secondary"
+            android:src="@drawable/ic_sources"
+            android:scaleType="centerInside"
+            android:padding="9dp"
+            android:contentDescription="@string/sources"
+            android:focusable="true"
+            android:stateListAnimator="@null" />
     </LinearLayout>
 
     <View
@@ -100,6 +99,8 @@
         android:paddingEnd="20dp"
         android:paddingTop="8dp"
         android:paddingBottom="6dp"
+        android:focusable="false"
+        android:descendantFocusability="afterDescendants"
         android:scrollbars="none"
         android:visibility="gone">
 
@@ -121,6 +122,9 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:clipToPadding="false"
+            android:focusable="false"
+            android:focusableInTouchMode="false"
+            android:descendantFocusability="afterDescendants"
             android:nextFocusUp="@+id/search"
             android:padding="10dp" />
 

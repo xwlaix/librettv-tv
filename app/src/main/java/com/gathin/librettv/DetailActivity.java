@@ -4,6 +4,7 @@ import android.app.Dialog;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -60,6 +61,7 @@ public class DetailActivity extends AppCompatActivity {
     private Dialog switchDialog;
     private List<Api.Movie> preloadedMirrors = new ArrayList<>();
     private boolean initialFocusDone = false;
+    private boolean searchingSources = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -125,6 +127,7 @@ public class DetailActivity extends AppCompatActivity {
         episodesLabel = findViewById(R.id.episodes_label);
         episodesList = findViewById(R.id.episodes);
         episodesList.setLayoutManager(new GridLayoutManager(this, 6));
+        episodesList.setItemAnimator(null);
         lineRow = findViewById(R.id.lines_scroll);
         lineBox = findViewById(R.id.lines);
 
@@ -259,6 +262,18 @@ public class DetailActivity extends AppCompatActivity {
                 lineBtn.setPadding(dp(14), 0, dp(14), 0);
                 lineBtn.setHeight(dp(38));
                 lineBtn.setOnClickListener(v -> showLine(index));
+                lineBtn.setOnKeyListener((v, keyCode, event) -> {
+                    if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                        return false;
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && index == 0) {
+                        return true;
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && index == lines.size() - 1) {
+                        return true;
+                    }
+                    return false;
+                });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 lp.setMarginEnd(dp(8));
@@ -298,6 +313,7 @@ public class DetailActivity extends AppCompatActivity {
 
     /** Cancels any in-flight source search tasks and collector thread. */
     private void cancelSwitchSource() {
+        searchingSources = false;
         if (switchWaitThread != null) {
             switchWaitThread.interrupt();
             switchWaitThread = null;
@@ -321,9 +337,12 @@ public class DetailActivity extends AppCompatActivity {
 
     /** Looks for the same title in every enabled collector and offers the other copies. */
     private void searchAllSources() {
+        if (searchingSources) {
+            return;
+        }
         cancelSwitchSource();
+        searchingSources = true;
         final String wanted = Api.normalizeTitle(name);
-        switchBtn.setEnabled(false);
         switchBtn.setText("正在找其他源…");
 
         final List<Future<List<Api.Movie>>> currentFutures = new ArrayList<>();
@@ -378,7 +397,7 @@ public class DetailActivity extends AppCompatActivity {
                 if (isFinishing() || isDestroyed()) {
                     return;
                 }
-                switchBtn.setEnabled(true);
+                searchingSources = false;
                 if (preloadedMirrors.size() > 1) {
                     switchBtn.setText("换源 (" + preloadedMirrors.size() + ")");
                 } else {
@@ -498,6 +517,34 @@ public class DetailActivity extends AppCompatActivity {
                 .trim();
     }
 
+    void focusEpisodePosition(int position) {
+        if (episodesList == null || position < 0) {
+            return;
+        }
+        RecyclerView.ViewHolder vh = episodesList.findViewHolderForAdapterPosition(position);
+        if (vh != null) {
+            vh.itemView.requestFocus();
+            return;
+        }
+        episodesList.scrollToPosition(position);
+        episodesList.post(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            RecyclerView.ViewHolder target = episodesList.findViewHolderForAdapterPosition(position);
+            if (target != null) {
+                target.itemView.requestFocus();
+            }
+        });
+    }
+
+    int episodeSpanCount() {
+        if (episodesList != null && episodesList.getLayoutManager() instanceof GridLayoutManager) {
+            return Math.max(1, ((GridLayoutManager) episodesList.getLayoutManager()).getSpanCount());
+        }
+        return 6;
+    }
+
     static class EpisodeAdapter extends RecyclerView.Adapter<EpisodeAdapter.VH> {
         private final DetailActivity host;
         private final List<String[]> episodes;
@@ -511,7 +558,24 @@ public class DetailActivity extends AppCompatActivity {
 
         void setResume(History.Entry resume) {
             this.resume = resume;
-            notifyDataSetChanged();
+            if (host.episodesList == null) {
+                return;
+            }
+            for (int i = 0; i < host.episodesList.getChildCount(); i++) {
+                View child = host.episodesList.getChildAt(i);
+                int pos = host.episodesList.getChildAdapterPosition(child);
+                RecyclerView.ViewHolder vh = host.episodesList.getChildViewHolder(child);
+                if (pos == RecyclerView.NO_POSITION || pos >= episodes.size() || !(vh instanceof VH)) {
+                    continue;
+                }
+                bindStyle((VH) vh, episodes.get(pos)[0]);
+            }
+        }
+
+        private void bindStyle(VH holder, String epName) {
+            boolean watched = resume != null && !resume.finished && epName.equals(resume.episodeName);
+            holder.name.setTextColor(host.getColor(watched ? R.color.accent : R.color.text));
+            holder.name.setTypeface(null, watched ? Typeface.BOLD : Typeface.NORMAL);
         }
 
         @NonNull
@@ -524,12 +588,38 @@ public class DetailActivity extends AppCompatActivity {
         public void onBindViewHolder(@NonNull VH holder, int position) {
             String[] ep = episodes.get(position);
             holder.name.setText(ep[0]);
-            boolean watched = resume != null && !resume.finished && ep[0].equals(resume.episodeName);
-            holder.name.setTextColor(host.getColor(watched ? R.color.accent : R.color.text));
-            holder.name.setTypeface(null, watched ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            bindStyle(holder, ep[0]);
             holder.itemView.setOnClickListener(v -> {
                 Intent i = host.playIntent(ep[1], ep[0]);
                 host.startActivity(i);
+            });
+            holder.itemView.setOnKeyListener((v, keyCode, event) -> {
+                if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                    return false;
+                }
+                int count = getItemCount();
+                int span = host.episodeSpanCount();
+                int pos = holder.getBindingAdapterPosition();
+                if (pos == RecyclerView.NO_POSITION || count <= 0) {
+                    return false;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    int nextPos = pos + span;
+                    if (nextPos < count) {
+                        host.focusEpisodePosition(nextPos);
+                    } else {
+                        int lastRowStart = ((count - 1) / span) * span;
+                        if (pos < lastRowStart) {
+                            host.focusEpisodePosition(count - 1);
+                        }
+                    }
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP && pos >= span) {
+                    host.focusEpisodePosition(pos - span);
+                    return true;
+                }
+                return false;
             });
         }
 

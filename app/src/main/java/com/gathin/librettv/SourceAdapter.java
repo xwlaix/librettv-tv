@@ -161,15 +161,7 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     @Override
     public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
         LayoutInflater inflater = LayoutInflater.from(parent.getContext());
-        SourceVH vh = new SourceVH(inflater.inflate(R.layout.item_source, parent, false));
-        vh.itemView.setOnKeyListener((v, keyCode, event) -> {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
-                callbacks.onCloseDrawer();
-                return true;
-            }
-            return false;
-        });
-        return vh;
+        return new SourceVH(inflater.inflate(R.layout.item_source, parent, false));
     }
 
     @Override
@@ -181,11 +173,18 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
             vh.name.setTextColor(context.getColor(R.color.text_dim));
             vh.mark.setText("");
             vh.state.setVisibility(View.GONE);
+            vh.itemView.setFocusable(false);
+            vh.itemView.setClickable(false);
             vh.itemView.setNextFocusRightId(View.NO_ID);
             vh.itemView.setBackgroundResource(R.drawable.bg_source);
             vh.itemView.setOnClickListener(null);
+            vh.itemView.setOnKeyListener(null);
+            vh.state.setOnKeyListener(null);
             return;
         }
+        vh.itemView.setFocusable(true);
+        vh.itemView.setClickable(true);
+        attachDrawerKeyListeners(vh);
         if (item == DOUBAN_ROW) {
             bindActionRow(vh, "豆瓣热门", "🔥", callbacks.isDoubanActive(), callbacks::onOpenDouban);
             return;
@@ -254,6 +253,70 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         vh.itemView.setBackgroundResource(active ? R.drawable.bg_source_sel : R.drawable.bg_source);
         vh.name.setTextColor(context.getColor(active ? R.color.accent : R.color.text));
         vh.itemView.setOnClickListener(v -> action.run());
+    }
+
+    private void attachDrawerKeyListeners(final SourceVH vh) {
+        vh.itemView.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                return false;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                callbacks.onCloseDrawer();
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (vh.state.getVisibility() == View.VISIBLE) {
+                    vh.state.requestFocus();
+                }
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                return handleDrawerDown(vh.getBindingAdapterPosition());
+            }
+            return false;
+        });
+        vh.state.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) {
+                return false;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                vh.itemView.requestFocus();
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                return handleDrawerDown(vh.getBindingAdapterPosition());
+            }
+            return false;
+        });
+    }
+
+    private boolean handleDrawerDown(int pos) {
+        if (pos == RecyclerView.NO_POSITION || pos >= items.size() - 1) {
+            return true;
+        }
+        int nextPos = pos + 1;
+        if (items.get(nextPos) instanceof String) {
+            int skipPos = nextPos + 1;
+            if (skipPos < items.size() && list != null) {
+                RecyclerView.ViewHolder nextVh = list.findViewHolderForAdapterPosition(skipPos);
+                if (nextVh != null) {
+                    nextVh.itemView.requestFocus();
+                } else {
+                    list.scrollToPosition(skipPos);
+                    list.post(() -> {
+                        RecyclerView.ViewHolder target = list.findViewHolderForAdapterPosition(skipPos);
+                        if (target != null) {
+                            target.itemView.requestFocus();
+                        }
+                    });
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     @Override

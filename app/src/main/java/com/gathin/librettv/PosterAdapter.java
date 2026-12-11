@@ -22,7 +22,7 @@ final class PosterAdapter extends RecyclerView.Adapter<PosterAdapter.VH> {
 
         void onOpenDetail(Api.Movie movie);
 
-        int gridUpTarget();
+        int gridUpTarget(int position);
 
         boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event);
     }
@@ -36,8 +36,61 @@ final class PosterAdapter extends RecyclerView.Adapter<PosterAdapter.VH> {
     }
 
     void setItems(List<Api.Movie> items) {
-        this.items = items;
+        this.items = items == null ? new ArrayList<>() : new ArrayList<>(items);
         notifyDataSetChanged();
+    }
+
+    void appendItems(List<Api.Movie> more) {
+        if (more == null || more.isEmpty()) {
+            return;
+        }
+        int start = items.size();
+        items.addAll(more);
+        notifyItemRangeInserted(start, more.size());
+    }
+
+    /**
+     * Incrementally merges concurrent source search results without detaching focused cards:
+     * updates visible subtitles/badges in place and inserts only newly appended tail entries.
+     */
+    void syncMerged(List<Api.Movie> next) {
+        if (next == null) {
+            setItems(new ArrayList<>());
+            return;
+        }
+        int oldSize = items.size();
+        if (oldSize == 0 || next.size() < oldSize || !samePrefix(items, next)) {
+            setItems(next);
+            return;
+        }
+        this.items = new ArrayList<>(next);
+        if (grid != null) {
+            for (int i = 0; i < grid.getChildCount(); i++) {
+                View child = grid.getChildAt(i);
+                int pos = grid.getChildAdapterPosition(child);
+                RecyclerView.ViewHolder vh = grid.getChildViewHolder(child);
+                if (pos == RecyclerView.NO_POSITION || pos >= oldSize || !(vh instanceof VH)) {
+                    continue;
+                }
+                Api.Movie m = items.get(pos);
+                bindSubtitle((VH) vh, m);
+                bindBadge((VH) vh, m);
+            }
+        }
+        if (next.size() > oldSize) {
+            notifyItemRangeInserted(oldSize, next.size() - oldSize);
+        }
+    }
+
+    private static boolean samePrefix(List<Api.Movie> prev, List<Api.Movie> next) {
+        for (int i = 0; i < prev.size(); i++) {
+            Api.Movie a = prev.get(i);
+            Api.Movie b = next.get(i);
+            if (!TextUtils.equals(a.sourceKey, b.sourceKey) || !TextUtils.equals(a.id, b.id)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -82,6 +135,17 @@ final class PosterAdapter extends RecyclerView.Adapter<PosterAdapter.VH> {
     public void onBindViewHolder(@NonNull VH holder, int position) {
         Api.Movie m = items.get(position);
         holder.title.setText(m.name);
+        bindSubtitle(holder, m);
+        Sources.Source s = Sources.byKey(m.sourceKey);
+        ImageLoader.load(holder.poster, m.pic, s == null ? null : s.origin() + "/");
+        bindBadge(holder, m);
+        holder.itemView.setOnClickListener(v -> host.onOpenDetail(m));
+        holder.itemView.setNextFocusUpId(host.gridUpTarget(position));
+        holder.itemView.setOnKeyListener((v, keyCode, event) ->
+                host.onGridKey(holder, getItemCount(), keyCode, event));
+    }
+
+    private static void bindSubtitle(VH holder, Api.Movie m) {
         StringBuilder sub = new StringBuilder();
         if (!TextUtils.isEmpty(m.year)) {
             sub.append(m.year);
@@ -106,13 +170,6 @@ final class PosterAdapter extends RecyclerView.Adapter<PosterAdapter.VH> {
             sub.append(" · ").append(m.remarks);
         }
         holder.subtitle.setText(sub.toString());
-        Sources.Source s = Sources.byKey(m.sourceKey);
-        ImageLoader.load(holder.poster, m.pic, s == null ? null : s.origin() + "/");
-        bindBadge(holder, m);
-        holder.itemView.setOnClickListener(v -> host.onOpenDetail(m));
-        holder.itemView.setNextFocusUpId(host.gridUpTarget());
-        holder.itemView.setOnKeyListener((v, keyCode, event) ->
-                host.onGridKey(holder, getItemCount(), keyCode, event));
     }
 
     @Override

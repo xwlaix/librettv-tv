@@ -6,7 +6,6 @@
     android:background="@drawable/bg_card"
     android:focusable="true"
     android:focusableInTouchMode="false"
-    android:nextFocusUp="@+id/search"
     android:padding="8dp"
     android:layout_margin="6dp">
 

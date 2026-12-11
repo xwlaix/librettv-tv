@@ -20,7 +20,7 @@ final class HistoryAdapter extends RecyclerView.Adapter<HistoryAdapter.VH> {
     interface Host {
         void onResumeHistory(History.Entry entry);
 
-        int gridUpTarget();
+        int gridUpTarget(int position);
 
         boolean onGridKey(RecyclerView.ViewHolder holder, int itemCount, int keyCode, KeyEvent event);
     }
@@ -69,7 +69,7 @@ final class HistoryAdapter extends RecyclerView.Adapter<HistoryAdapter.VH> {
         Sources.Source s = Sources.byKey(e.sourceKey);
         ImageLoader.load(holder.poster, e.pic, s == null ? null : s.origin() + "/");
         holder.itemView.setOnClickListener(v -> host.onResumeHistory(e));
-        holder.itemView.setNextFocusUpId(host.gridUpTarget());
+        holder.itemView.setNextFocusUpId(host.gridUpTarget(position));
         holder.itemView.setOnKeyListener((v, keyCode, event) ->
                 host.onGridKey(holder, getItemCount(), keyCode, event));
     }
