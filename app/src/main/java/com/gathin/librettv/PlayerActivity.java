@@ -104,6 +104,10 @@ public class PlayerActivity extends AppCompatActivity {
     private boolean recorded;
     /** Whether this playback has already been retried through the instance. */
     private boolean triedProxy;
+    private List<String> proxyBaseCandidates = Collections.emptyList();
+    private int proxyBaseIndex = 0;
+    private boolean playingViaProxy;
+    private String currentProxyBase = "";
 
     private Runnable nextEpisodeTask;
     private int openSeq;
@@ -224,6 +228,9 @@ public class PlayerActivity extends AppCompatActivity {
             public void onPlaybackStateChanged(int state) {
                 Log.d(TAG, "state=" + state + " pos=" + player.getCurrentPosition() + "/" + player.getDuration());
                 if (state == Player.STATE_READY) {
+                    if (playingViaProxy && !currentProxyBase.isEmpty()) {
+                        Server.markActiveBase(currentProxyBase);
+                    }
                     if (isLive) {
                         main.removeCallbacks(liveStableResetTask);
                         main.postDelayed(liveStableResetTask, LIVE_STABLE_RESET_MS);
@@ -236,6 +243,9 @@ public class PlayerActivity extends AppCompatActivity {
                         scheduleSave();
                     }
                 } else if (state == Player.STATE_ENDED) {
+                    if (playingViaProxy && !currentProxyBase.isEmpty()) {
+                        Server.markActiveBase(currentProxyBase);
+                    }
                     if (isLive) {
                         main.removeCallbacks(liveStableResetTask);
                         handleLiveFailure(null);
@@ -276,8 +286,13 @@ public class PlayerActivity extends AppCompatActivity {
     /** Resolves a share page to its playlist, then starts playing. */
     private void open(String url, boolean viaProxy) {
         final int seq = ++openSeq;
+        boolean effProxy = viaProxy || alwaysProxy();
+        if (!effProxy) {
+            proxyBaseIndex = 0;
+            proxyBaseCandidates = Collections.emptyList();
+        }
         if (isLive || Api.looksLikeMedia(url)) {
-            play(url, viaProxy || alwaysProxy());
+            play(url, effProxy);
             return;
         }
         // A "/share/xxxx" page: follow it to the real playlist before handing it to the player.
@@ -292,7 +307,7 @@ public class PlayerActivity extends AppCompatActivity {
                     showError("该线路无法播放，换一条线路试试", true);
                     return;
                 }
-                play(media, viaProxy || alwaysProxy());
+                play(media, effProxy);
             });
         });
     }
@@ -307,20 +322,34 @@ public class PlayerActivity extends AppCompatActivity {
             return;
         }
         mediaUrl = media;
+        playingViaProxy = viaProxy;
+        currentProxyBase = "";
         Log.d(TAG, "play " + episodeName + " index=" + episodeIndex + "/" + episodeUrls.length
                 + " proxy=" + viaProxy + " media=" + media);
         Map<String, String> headers = new HashMap<>();
         String target = media;
         if (viaProxy) {
-            // The instance rewrites the playlist so its segments come back through the instance,
-            // and those requests need the session as much as the first one does.
-            String proxied = Server.proxyUrl(media);
-            if (proxied == null || Server.cookie().isEmpty()) {
+            if (Server.cookie().isEmpty()) {
                 showError("无法通过实例播放（未登录）", true);
                 return;
             }
+            if (proxyBaseCandidates.isEmpty() || proxyBaseIndex == 0) {
+                proxyBaseCandidates = Server.baseCandidates();
+            }
+            String base = (proxyBaseIndex >= 0 && proxyBaseIndex < proxyBaseCandidates.size())
+                    ? proxyBaseCandidates.get(proxyBaseIndex)
+                    : Server.activeBase();
+            String proxied = Server.proxyUrlForBase(base, media);
+            if (proxied == null) {
+                showError("无法通过实例播放（实例地址无效）", true);
+                return;
+            }
+            currentProxyBase = base;
             target = proxied;
             headers.put("Cookie", Server.cookie());
+            if (!referer.isEmpty()) {
+                headers.put("Referer", referer);
+            }
         } else if (!referer.isEmpty()) {
             headers.put("Referer", referer);
         }
@@ -377,12 +406,21 @@ public class PlayerActivity extends AppCompatActivity {
      * CDN the TV cannot reach is the common case on a home network, and the NAS can.
      */
     private void onPlayFailed(PlaybackException e) {
+        if (playingViaProxy && proxyBaseIndex + 1 < proxyBaseCandidates.size()
+                && !mediaUrl.isEmpty() && !Server.cookie().isEmpty()) {
+            proxyBaseIndex++;
+            showOverlay("实例代理地址切换重试 (" + (proxyBaseIndex + 1) + "/" + proxyBaseCandidates.size() + ")…");
+            play(mediaUrl, true);
+            return;
+        }
         if (isLive) {
             handleLiveFailure(e);
             return;
         }
         if (!triedProxy && Server.playFallback() && !Server.cookie().isEmpty()) {
             triedProxy = true;
+            proxyBaseIndex = 0;
+            proxyBaseCandidates = Server.baseCandidates();
             showOverlay("直连失败，改由 NAS 代理播放…");
             // Through open() rather than play(): a share page has to be resolved again, and the
             // resolution itself then goes through the instance as well.
@@ -424,6 +462,10 @@ public class PlayerActivity extends AppCompatActivity {
         main.removeCallbacks(liveStableResetTask);
         liveRetryCount = 0;
         triedProxy = false;
+        proxyBaseIndex = 0;
+        proxyBaseCandidates = Collections.emptyList();
+        playingViaProxy = false;
+        currentProxyBase = "";
         seeked = false;
         open(episodeUrl, false);
     }

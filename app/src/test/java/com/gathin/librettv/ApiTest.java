@@ -3,10 +3,12 @@ package com.gathin.librettv;
 import org.junit.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class ApiTest {
@@ -132,6 +134,9 @@ public class ApiTest {
         m1.playFrom = "云播";
         m1.sourceKey = "src_a";
         m1.sourceName = "主源A";
+        m1.sourceUrl = "https://a.example.com/api.php/provide/vod";
+        m1.director = "孙皓";
+        m1.actor = "张若昀";
 
         Api.Movie m2 = new Api.Movie();
         m2.id = "102";
@@ -160,6 +165,9 @@ public class ApiTest {
         assertEquals("云播", d1.playFrom);
         assertEquals("src_a", d1.sourceKey);
         assertEquals("主源A", d1.sourceName);
+        assertEquals("https://a.example.com/api.php/provide/vod", d1.sourceUrl);
+        assertEquals("孙皓", d1.director);
+        assertEquals("张若昀", d1.actor);
 
         Api.Movie d2 = decoded.get(1);
         assertEquals("102", d2.id);
@@ -176,6 +184,76 @@ public class ApiTest {
         List<Api.Movie> capped = Api.decodeMirrors(Api.encodeMirrors(thirty));
         assertEquals(25, capped.size());
         assertEquals("24", capped.get(24).id);
+    }
+
+    @Test
+    public void parseAggregateSearchMapsEnvIndicesMissingKeysAndSourceUrl() {
+        List<Sources.Source> reqSources = Arrays.asList(
+                new Sources.Source("k_zero", "零号源", "https://s0.example.com", false, "", true),
+                new Sources.Source("k_one", "一号源", "https://s1.example.com/api.php/provide/vod", false, "", true),
+                new Sources.Source("k_two", "二号源", "https://s2.example.com/api.php/provide/vod", false, "", true)
+        );
+        String json = "{\n"
+                + "  \"list\": [\n"
+                + "    {\"vodId\": \"10\", \"name\": \"三体\", \"sourceKey\": \"env_0\", \"sourceName\": \"零号源\", \"sourceUrl\": \"https://s0.example.com/api.php/provide/vod\", \"remarks\": \"全30集\"},\n"
+                + "    {\"vodId\": \"20\", \"name\": \"三体\", \"sourceKey\": \"\", \"sourceName\": \"野生源\", \"sourceUrl\": \"https://ext.example.com/api.php/provide/vod\"}\n"
+                + "  ],\n"
+                + "  \"failures\": [\n"
+                + "    {\"sourceKey\": \"env_1\", \"error\": \"timeout\", \"timedOut\": true},\n"
+                + "    {\"error\": \"unknown-source-failure\"}\n"
+                + "  ]\n"
+                + "}";
+
+        Api.AggregateResult res = Api.parseAggregateSearch(json, reqSources);
+        assertTrue(res.ok);
+        assertEquals(2, res.items.size());
+        assertEquals("k_zero", res.items.get(0).sourceKey);
+        assertEquals("三体", res.items.get(0).name);
+        assertEquals("全30集", res.items.get(0).remarks);
+
+        assertEquals(Sources.urlKeyOf("https://ext.example.com/api.php/provide/vod"), res.items.get(1).sourceKey);
+        assertEquals("https://ext.example.com/api.php/provide/vod", res.items.get(1).sourceUrl);
+
+        assertEquals(2, res.failedCount);
+        assertTrue(res.failedSourceKeys.contains("k_one"));
+        assertEquals(1, res.failedSourceKeys.size());
+    }
+
+    @Test
+    public void parseInstanceDetailExtractsEpisodesAndVideoInfoMetadata() {
+        Sources.Source src = new Sources.Source("k1", "测试源", "https://s1.example.com", false, "", true);
+        String json = "{\n"
+                + "  \"episodes\": [\"https://cdn.example.com/ep1.m3u8\", \"第2集加长$https://cdn.example.com/ep2.m3u8\"],\n"
+                + "  \"videoInfo\": {\n"
+                + "    \"title\": \"繁花\",\n"
+                + "    \"cover\": \"https://img.example.com/fh.jpg\",\n"
+                + "    \"desc\": \"九十年代上海故事\",\n"
+                + "    \"director\": \"王家卫\",\n"
+                + "    \"actor\": \"胡歌 / 马伊琍\",\n"
+                + "    \"year\": \"2023\",\n"
+                + "    \"area\": \"大陆\",\n"
+                + "    \"typeName\": \"剧情\",\n"
+                + "    \"remarks\": \"全30集\"\n"
+                + "  }\n"
+                + "}";
+
+        Api.Movie m = Api.parseInstanceDetail(json, src, "889");
+        assertNotNull(m);
+        assertEquals("繁花", m.name);
+        assertEquals("https://img.example.com/fh.jpg", m.pic);
+        assertEquals("九十年代上海故事", m.content);
+        assertEquals("王家卫", m.director);
+        assertEquals("胡歌 / 马伊琍", m.actor);
+        assertEquals("2023", m.year);
+
+        List<Api.Line> lines = Api.parseLines(m.playUrl, m.playFrom);
+        assertEquals(1, lines.size());
+        assertEquals("测试源", lines.get(0).label);
+        assertEquals(2, lines.get(0).episodes.size());
+        assertEquals("第1集", lines.get(0).episodes.get(0)[0]);
+        assertEquals("https://cdn.example.com/ep1.m3u8", lines.get(0).episodes.get(0)[1]);
+        assertEquals("第2集加长", lines.get(0).episodes.get(1)[0]);
+        assertEquals("https://cdn.example.com/ep2.m3u8", lines.get(0).episodes.get(1)[1]);
     }
 
     private static Api.Category category(int id, int pid, String name) {

@@ -3,9 +3,21 @@ package com.gathin.librettv;
 import org.junit.After;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -16,6 +28,7 @@ public class LiveSourcesTest {
     @After
     public void tearDown() {
         LiveSources.apply(Collections.emptyList(), Collections.emptyList());
+        Server.resetForTest(null);
     }
 
     @Test
@@ -139,5 +152,124 @@ public class LiveSourcesTest {
         assertEquals("自定义独立源", all.get(1).name);
         assertEquals("http://127.0.0.1/custom.m3u", all.get(1).url);
         assertFalse(all.get(1).remote);
+    }
+
+    @Test
+    public void decodePlaylistBytesHandlesUtf8BomAndGbkFallback() {
+        String txt = "央视,#genre#\nCCTV1 综合,http://live.example.com/cctv1.m3u8\n";
+        byte[] utf8 = txt.getBytes(StandardCharsets.UTF_8);
+        byte[] bomUtf8 = new byte[utf8.length + 3];
+        bomUtf8[0] = (byte) 0xEF;
+        bomUtf8[1] = (byte) 0xBB;
+        bomUtf8[2] = (byte) 0xBF;
+        System.arraycopy(utf8, 0, bomUtf8, 3, utf8.length);
+        assertEquals(txt, LiveSources.decodePlaylistBytes(bomUtf8));
+
+        byte[] gbkBytes = txt.getBytes(Charset.forName("GBK"));
+        String decodedGbk = LiveSources.decodePlaylistBytes(gbkBytes);
+        assertEquals(txt, decodedGbk);
+        List<LiveSources.Channel> channels = LiveSources.parsePlaylist(decodedGbk, "GBK源");
+        assertEquals(1, channels.size());
+        assertEquals("央视", channels.get(0).group);
+        assertEquals("CCTV1 综合", channels.get(0).name);
+    }
+
+    @Test
+    public void parseInstancePlaylistMatchesApiExamplesAndFetchFallsBackOn400() throws Exception {
+        String apiJson = "{\n"
+                + "  \"channels\": [\n"
+                + "    {\n"
+                + "      \"id\": \"CCTV13\",\n"
+                + "      \"name\": \"CCTV13\",\n"
+                + "      \"url\": \"http://ali-m-l.cztv.com/live/1080p.m3u8\",\n"
+                + "      \"logo\": \"https://tb.zbds.top/logo/CCTV13.png\",\n"
+                + "      \"group\": \"央视频道\",\n"
+                + "      \"tvgId\": \"CCTV13\",\n"
+                + "      \"rawName\": \"CCTV13\"\n"
+                + "    },\n"
+                + "    {\"id\": \"bad\", \"name\": \"无效\", \"url\": \"rtsp://bad/1\"}\n"
+                + "  ],\n"
+                + "  \"groups\": [\"央视频道\"]\n"
+                + "}";
+        List<LiveSources.Channel> parsed = LiveSources.parseInstancePlaylist(apiJson, "央行清单");
+        assertEquals(1, parsed.size());
+        assertEquals("CCTV13", parsed.get(0).name);
+        assertEquals("央视频道", parsed.get(0).group);
+        assertEquals("https://tb.zbds.top/logo/CCTV13.png", parsed.get(0).logo);
+        assertEquals("央行清单", parsed.get(0).sourceName);
+
+        final AtomicInteger instanceCalls = new AtomicInteger();
+        final String gbkPlaylist = "地方,#genre#\n重庆卫视,http://192.168.1.5/cq.m3u8\n";
+        final byte[] gbkBytes = gbkPlaylist.getBytes(Charset.forName("GBK"));
+
+        ServerSocket ss = new ServerSocket();
+        ss.bind(new InetSocketAddress("127.0.0.1", 0));
+        Thread serverThread = new Thread(() -> {
+            while (!ss.isClosed()) {
+                try (Socket s = ss.accept()) {
+                    InputStream in = s.getInputStream();
+                    StringBuilder req = new StringBuilder();
+                    int c;
+                    while ((c = in.read()) != -1) {
+                        req.append((char) c);
+                        if (req.toString().endsWith("\r\n\r\n")) {
+                            break;
+                        }
+                    }
+                    String firstLine = req.toString().split("\\r?\\n")[0];
+                    byte[] body;
+                    int code;
+                    if (firstLine.contains("/api/live/playlist") || firstLine.contains("/api/proxy")) {
+                        instanceCalls.incrementAndGet();
+                        code = 400;
+                        body = "{\"error\":\"无效的 URL\"}".getBytes(StandardCharsets.UTF_8);
+                    } else {
+                        code = 200;
+                        body = gbkBytes;
+                    }
+                    OutputStream out = s.getOutputStream();
+                    String head = "HTTP/1.1 " + code + " OK\r\nContent-Length: " + body.length
+                            + "\r\nConnection: close\r\n\r\n";
+                    out.write(head.getBytes(StandardCharsets.US_ASCII));
+                    out.write(body);
+                    out.flush();
+                } catch (IOException ignored) {
+                    break;
+                }
+            }
+        }, "live-test-http");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        try {
+            final Map<String, String> mem = new ConcurrentHashMap<>();
+            Server.resetForTest(new Server.Store() {
+                @Override
+                public String get(String key, String def) {
+                    String v = mem.get(key);
+                    return v == null ? def : v;
+                }
+
+                @Override
+                public void put(String key, String value) {
+                    mem.put(key, value);
+                }
+            });
+            String base = "http://127.0.0.1:" + ss.getLocalPort();
+            mem.put(Server.K_URL, base);
+            mem.put(Server.K_COOKIE, "ltv_session=active");
+            Server.setViaProxy(true);
+
+            LiveSources.LiveSource src = new LiveSources.LiveSource(
+                    "l1", "内网GBK", base + "/lan-live.txt", "", false);
+            LiveSources.FetchResult res = LiveSources.fetchChannelsResult(src);
+            assertTrue(res.ok());
+            assertEquals(2, instanceCalls.get()); // /api/live/playlist + /api/proxy both rejected 400 -> fell back direct
+            assertEquals(1, res.channels.size());
+            assertEquals("重庆卫视", res.channels.get(0).name);
+            assertEquals("地方", res.channels.get(0).group);
+        } finally {
+            ss.close();
+        }
     }
 }

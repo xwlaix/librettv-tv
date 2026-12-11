@@ -74,6 +74,11 @@ public final class Server {
     public static final String K_REMOTE = "remote_sources";
     public static final String K_LIVE_REMOTE = "remote_live_sources";
     public static final String K_LIVE_CUSTOM = "custom_live_sources";
+    public static final String K_SOURCES_ETAG = "sources_etag";
+    public static final String K_SOURCES_ETAG_URL = "sources_etag_url";
+    public static final String K_SOURCES_SYNCED_AT = "sources_synced_at";
+    public static final String K_SOURCES_STALE_MIN = "sources_stale_min";
+    public static final String K_SOURCES_META = "sources_meta";
 
     private static final int CONNECT_MS = 5000;
     private static final int READ_MS = 15000;
@@ -113,6 +118,7 @@ public final class Server {
     /** What a source sync came back with. */
     public static final class Sync {
         public boolean ok;
+        public boolean notModified;
         public String message = "";
         /** The instance's version, when the list told us. */
         public String version = "";
@@ -213,6 +219,11 @@ public final class Server {
     public static void setSourcesUrls(String raw) {
         put(K_SOURCES_URLS, raw == null ? "" : raw.trim());
         put(K_ACTIVE_SOURCES, "");
+        put(K_SOURCES_ETAG, "");
+        put(K_SOURCES_ETAG_URL, "");
+        put(K_SOURCES_SYNCED_AT, "");
+        put(K_SOURCES_STALE_MIN, "");
+        put(K_SOURCES_META, "");
     }
 
     public static String customLiveUrlsRaw() {
@@ -293,11 +304,32 @@ public final class Server {
 
     /** The instance's address for one collector or stream URL, or null when it cannot be built. */
     public static String proxyUrl(String target) {
+        return proxyUrlForBase(activeBase(), target);
+    }
+
+    /** Builds a proxy URL targeting one specific instance base. */
+    public static String proxyUrlForBase(String base, String target) {
+        String cleanBase = trimUrl(base);
+        if (cleanBase.isEmpty() || target == null || target.isEmpty()) {
+            return null;
+        }
         try {
-            return activeBase() + "/api/proxy?url=" + URLEncoder.encode(target, "UTF-8");
+            return cleanBase + "/api/proxy?url=" + URLEncoder.encode(target, "UTF-8");
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** Ordered list of candidate proxy URLs across active, LAN, and WAN instance bases. */
+    public static List<String> proxyUrls(String target) {
+        List<String> out = new ArrayList<>();
+        for (String base : bases()) {
+            String proxied = proxyUrlForBase(base, target);
+            if (proxied != null && !out.contains(proxied)) {
+                out.add(proxied);
+            }
+        }
+        return out;
     }
 
     public static boolean mergeBuiltin() {
@@ -397,6 +429,19 @@ public final class Server {
         return candidates.isEmpty() ? url() : candidates.get(0);
     }
 
+    /** Candidate instance bases ordered by last active, LAN, then WAN. */
+    public static List<String> baseCandidates() {
+        return java.util.Collections.unmodifiableList(bases());
+    }
+
+    /** Remembers {@code base} as active when it matches a configured LAN or WAN base. */
+    public static void markActiveBase(String base) {
+        String clean = trimUrl(base);
+        if (!clean.isEmpty() && (clean.equals(url()) || clean.equals(altUrl()))) {
+            put(K_ACTIVE_BASE, clean);
+        }
+    }
+
     private static List<String> bases() {
         String a = url();
         String b = altUrl();
@@ -418,24 +463,34 @@ public final class Server {
     // ------------------------------------------------------------------ instance
 
     public static Resp get(String path) {
-        return call(path, "GET", null, "*/*", true);
+        return call(path, "GET", null, "*/*", true, null);
     }
 
     public static Resp post(String path, String json) {
-        return call(path, "POST", json, "application/json", false);
+        return call(path, "POST", json, "application/json", false, null);
+    }
+
+    /** Authenticated POST that transparently re-authenticates once when a 401 is returned. */
+    public static Resp postAuthed(String path, String json) {
+        return call(path, "POST", json, "application/json", true, null);
     }
 
     private static Resp call(String path, String method, String json, String accept, boolean retryAuth) {
+        return call(path, method, json, accept, retryAuth, null);
+    }
+
+    private static Resp call(String path, String method, String json, String accept,
+                             boolean retryAuth, String referer) {
         Resp last = null;
         for (String base : bases()) {
             try {
                 String sentCookie = cookie();
-                Resp r = once(base, path, method, json, accept, PROXY_READ_MS);
+                Resp r = once(base, path, method, json, accept, PROXY_READ_MS, referer);
                 put(K_ACTIVE_BASE, base);
                 if (r.code == 401) {
                     authNeeded = true;
                     if (retryAuth && reloginIfNeeded(sentCookie)) {
-                        return call(path, method, json, accept, false);
+                        return call(path, method, json, accept, false, referer);
                     }
                     notifyAuth();
                 } else if (r.code == 503 && isDataPath(path)) {
@@ -482,7 +537,7 @@ public final class Server {
     }
 
     private static Resp once(String base, String path, String method, String json, String accept,
-                             int readMs) throws IOException {
+                             int readMs, String referer) throws IOException {
         HttpURLConnection c = openInstance(base + path);
         try {
             c.setConnectTimeout(CONNECT_MS);
@@ -492,6 +547,9 @@ public final class Server {
             c.setRequestProperty("User-Agent", Api.UA);
             c.setRequestProperty("Accept", accept);
             c.setRequestProperty("Accept-Encoding", "gzip");
+            if (referer != null && !referer.isEmpty()) {
+                c.setRequestProperty("Referer", referer);
+            }
             String cookie = cookie();
             if (!cookie.isEmpty()) {
                 c.setRequestProperty("Cookie", cookie);
@@ -524,7 +582,7 @@ public final class Server {
         synchronized (LOGIN_LOCK) {
             setPassword(pwd);
             Resp r = call("/api/auth", "POST", "{\"password\":" + JSONObject.quote(pwd == null ? "" : pwd) + "}",
-                    "application/json", false);
+                    "application/json", false, null);
             if (r.code != 200) {
                 put(K_COOKIE, "");
                 return false;
@@ -590,8 +648,9 @@ public final class Server {
                 path = null;
             }
             if (path != null) {
-                Resp r = call(path, "GET", null, "*/*", true);
-                if (r.error == null) {
+                String effAccept = (accept == null || accept.isEmpty()) ? "*/*" : accept;
+                Resp r = call(path, "GET", null, effAccept, true, referer);
+                if (r.ok()) {
                     return r;
                 }
             }
@@ -638,20 +697,63 @@ public final class Server {
      * {@code /api/status} plus its subscriptions.
      */
     public static Sync syncSources() {
+        return syncSources(true);
+    }
+
+    /**
+     * Reads the collector list: when {@code force} is false and cached sources are within
+     * {@code staleAfterMinutes}, reuses cached data directly; otherwise checks {@code /tv-sources.json}
+     * with conditional {@code If-None-Match} ({@code 304 Not Modified}) and falls back to
+     * {@code /api/status}.
+     */
+    public static Sync syncSources(boolean force) {
         Sync out = new Sync();
         // The list itself is public, but the proxy the collectors go through is not, so the
         // session is opened first rather than after the first 401.
         if (viaProxy()) {
             ensureLogin();
         }
+        String cachedRemote = str(K_REMOTE, "");
+        if (!force && !cachedRemote.isEmpty()) {
+            int staleMin = parseIntSafe(str(K_SOURCES_STALE_MIN, "0"));
+            long syncedAt = parseLongSafe(str(K_SOURCES_SYNCED_AT, "0"));
+            if (staleMin > 0 && syncedAt > 0
+                    && (System.currentTimeMillis() - syncedAt) < staleMin * 60_000L) {
+                fillSyncFromCache(out, cachedRemote, "");
+                return out;
+            }
+        }
+        String savedEtag = !cachedRemote.isEmpty() ? str(K_SOURCES_ETAG, "") : "";
+        String savedEtagUrl = str(K_SOURCES_ETAG_URL, "");
         String problem = "";
         for (String listUrl : sourcesUrls()) {
-            Resp r = publicGet(listUrl);
+            String ifNoneMatch = (!savedEtag.isEmpty() && listUrl.equals(savedEtagUrl)) ? savedEtag : "";
+            Resp r = publicGet(listUrl, ifNoneMatch);
+            if (r.code == 304 && !cachedRemote.isEmpty()) {
+                put(K_SOURCES_SYNCED_AT, String.valueOf(System.currentTimeMillis()));
+                put(K_ACTIVE_SOURCES, listUrl);
+                String newEtag = headerValue(r.headers, "ETag");
+                if (!newEtag.isEmpty()) {
+                    put(K_SOURCES_ETAG, newEtag);
+                    put(K_SOURCES_ETAG_URL, listUrl);
+                }
+                fillSyncFromCache(out, cachedRemote, listUrl);
+                return out;
+            }
             if (!r.ok()) {
                 problem = r.error != null ? r.error : "HTTP " + r.code;
                 continue;
             }
             if (readPublishedList(r.body, listUrl, out)) {
+                put(K_SOURCES_SYNCED_AT, String.valueOf(System.currentTimeMillis()));
+                String etag = headerValue(r.headers, "ETag");
+                if (!etag.isEmpty()) {
+                    put(K_SOURCES_ETAG, etag);
+                    put(K_SOURCES_ETAG_URL, listUrl);
+                } else {
+                    put(K_SOURCES_ETAG, "");
+                    put(K_SOURCES_ETAG_URL, "");
+                }
                 return out;
             }
             problem = "源清单不是预期的 JSON";
@@ -664,7 +766,28 @@ public final class Server {
         return out;
     }
 
-    /** The published list: {@code {name?, version?, instance?, sources: [...], liveSources: [...]}}. */
+    private static void fillSyncFromCache(Sync out, String cachedRemote, String listUrl) {
+        out.sources.addAll(Sources.decode(cachedRemote));
+        out.liveList.addAll(LiveSources.decode(str(K_LIVE_REMOTE, "")));
+        out.liveSources = out.liveList.size();
+        out.listUrl = listUrl;
+        try {
+            String metaRaw = str(K_SOURCES_META, "");
+            if (!metaRaw.isEmpty()) {
+                JSONObject meta = new JSONObject(metaRaw);
+                out.version = meta.optString("version", "");
+                out.passwordRequired = meta.optBoolean("passwordRequired", false);
+                if (out.listUrl.isEmpty()) {
+                    out.listUrl = meta.optString("listUrl", "");
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        out.notModified = true;
+        out.ok = true;
+    }
+
+    /** The published list: {@code {name?, version?, instance?, staleAfterMinutes?, sources: [...], liveSources: [...]}}. */
     private static boolean readPublishedList(String body, String listUrl, Sync out) {
         try {
             JSONObject obj = new JSONObject(Sources.stripJsonArtifacts(body));
@@ -685,6 +808,16 @@ public final class Server {
                 }
                 out.passwordRequired = instance.optBoolean("passwordRequired", false);
                 adoptInstance(instance);
+            }
+            int staleMin = obj.optInt("staleAfterMinutes", obj.optInt("stale_after_minutes", 0));
+            put(K_SOURCES_STALE_MIN, String.valueOf(Math.max(0, staleMin)));
+            try {
+                JSONObject meta = new JSONObject();
+                meta.put("version", out.version);
+                meta.put("passwordRequired", out.passwordRequired);
+                meta.put("listUrl", listUrl);
+                put(K_SOURCES_META, meta.toString());
+            } catch (Exception ignored) {
             }
             out.ok = true;
             put(K_ACTIVE_SOURCES, listUrl);
@@ -712,8 +845,8 @@ public final class Server {
         }
     }
 
-    /** A file on the instance that needs no session. */
-    private static Resp publicGet(String spec) {
+    /** A file on the instance that needs no session, with optional conditional ETag check. */
+    private static Resp publicGet(String spec, String ifNoneMatch) {
         Resp r = new Resp();
         HttpURLConnection c = null;
         try {
@@ -724,11 +857,17 @@ public final class Server {
             c.setRequestProperty("User-Agent", Api.UA);
             c.setRequestProperty("Accept", "application/json");
             c.setRequestProperty("Accept-Encoding", "gzip");
+            if (ifNoneMatch != null && !ifNoneMatch.isEmpty()) {
+                c.setRequestProperty("If-None-Match", ifNoneMatch);
+            }
             r.code = c.getResponseCode();
-            InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
-            if (in != null) {
-                r.raw = readBytes(in, c.getContentEncoding());
-                r.body = new String(r.raw, StandardCharsets.UTF_8);
+            r.headers = c.getHeaderFields();
+            if (r.code != HttpURLConnection.HTTP_NOT_MODIFIED) {
+                InputStream in = r.code >= 400 ? c.getErrorStream() : c.getInputStream();
+                if (in != null) {
+                    r.raw = readBytes(in, c.getContentEncoding());
+                    r.body = new String(r.raw, StandardCharsets.UTF_8);
+                }
             }
         } catch (Exception e) {
             r.error = describe(e);
@@ -738,6 +877,38 @@ public final class Server {
             }
         }
         return r;
+    }
+
+    private static String headerValue(Map<String, List<String>> headers, String target) {
+        if (headers == null || target == null) {
+            return "";
+        }
+        for (Map.Entry<String, List<String>> e : headers.entrySet()) {
+            if (e.getKey() != null && target.equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
+                for (String v : e.getValue()) {
+                    if (v != null && !v.trim().isEmpty()) {
+                        return v.trim();
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    private static int parseIntSafe(String raw) {
+        try {
+            return raw == null || raw.trim().isEmpty() ? 0 : Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private static long parseLongSafe(String raw) {
+        try {
+            return raw == null || raw.trim().isEmpty() ? 0L : Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
     }
 
     /**

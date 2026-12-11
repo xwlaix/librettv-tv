@@ -66,23 +66,35 @@ public class LanHelperServerTest {
         assertTrue(server.port() > 0);
 
         String baseUrl = "http://127.0.0.1:" + server.port();
+        String token = server.token();
+        assertTrue(token != null && !token.isEmpty());
+        assertTrue(lanUrl.endsWith("/?t=" + token));
 
-        // 1. GET / 返回 200 且包含 HTML 标题和卡片
-        HttpResp getResp = request("GET", baseUrl + "/", null);
+        // 0. 未携带 token 访问会被 403 拒绝，且不会触发回调
+        HttpResp deniedGet = request("GET", baseUrl + "/", null, null);
+        assertEquals(403, deniedGet.code);
+        HttpResp deniedSearch = request("POST", baseUrl + "/api/search", "{\"q\":\"非法请求\"}", null);
+        assertEquals(403, deniedSearch.code);
+        HttpResp deniedConfig = request("POST", baseUrl + "/api/config", "{\"url\":\"https://evil.com\"}", "wrong-token");
+        assertEquals(403, deniedConfig.code);
+
+        // 1. GET /?t=<token> 返回 200 且包含 HTML 标题、卡片与内嵌 token
+        HttpResp getResp = request("GET", baseUrl + "/?t=" + token, null, null);
         assertEquals(200, getResp.code);
         assertTrue(getResp.body.contains("<title>LibreTV 电视助手</title>"));
         assertTrue(getResp.body.contains("class=\"card\""));
         assertTrue(getResp.body.contains("推送搜片到电视"));
         assertTrue(getResp.body.contains("推送实例与直播源配置"));
+        assertTrue(getResp.body.contains(token));
 
-        // 2. POST /api/search 传入 {"q":"庆余年"} 触发 onRemoteSearch("庆余年")
-        HttpResp searchResp = request("POST", baseUrl + "/api/search", "{\"q\":\"庆余年\"}");
+        // 2. POST /api/search 携带 X-Helper-Token 传入 {"q":"庆余年"} 触发 onRemoteSearch("庆余年")
+        HttpResp searchResp = request("POST", baseUrl + "/api/search", "{\"q\":\"庆余年\"}", token);
         assertEquals(200, searchResp.code);
         assertEquals("{\"ok\":true}", searchResp.body.trim());
         assertTrue(searchLatch.await(3, TimeUnit.SECONDS));
         assertEquals("庆余年", searchedKeyword.get());
 
-        // 3. POST /api/config 传入 JSON 触发 onRemoteConfig(...)
+        // 3. POST /api/config 携带 X-Helper-Token 传入 JSON 触发 onRemoteConfig(...)
         String configJson = "{"
                 + "\"sourcesUrls\":\"https://src.example.com/tv-sources.json\","
                 + "\"url\":\"https://nas.example.com:8443\","
@@ -90,7 +102,7 @@ public class LanHelperServerTest {
                 + "\"password\":\"pass123\","
                 + "\"liveUrls\":\"http://192.168.10.8/iptv.m3u\""
                 + "}";
-        HttpResp configResp = request("POST", baseUrl + "/api/config", configJson);
+        HttpResp configResp = request("POST", baseUrl + "/api/config", configJson, token);
         assertEquals(200, configResp.code);
         assertEquals("{\"ok\":true}", configResp.body.trim());
         assertTrue(configLatch.await(3, TimeUnit.SECONDS));
@@ -109,12 +121,15 @@ public class LanHelperServerTest {
         assertNotEquals(server.port(), second.port());
     }
 
-    private static HttpResp request(String method, String url, String jsonBody) throws IOException {
+    private static HttpResp request(String method, String url, String jsonBody, String token) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         try {
             conn.setConnectTimeout(3000);
             conn.setReadTimeout(3000);
             conn.setRequestMethod(method);
+            if (token != null) {
+                conn.setRequestProperty("X-Helper-Token", token);
+            }
             if (jsonBody != null) {
                 byte[] payload = jsonBody.getBytes(StandardCharsets.UTF_8);
                 conn.setDoOutput(true);

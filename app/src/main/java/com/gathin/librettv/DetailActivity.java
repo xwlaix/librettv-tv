@@ -42,6 +42,9 @@ public class DetailActivity extends AppCompatActivity {
     private String playFrom = "";
     private String sourceKey = "";
     private String sourceName = "";
+    private String sourceUrl = "";
+    private String director = "";
+    private String actor = "";
     private String vodId = "";
     private Sources.Source source;
     private List<Api.Line> lines = new ArrayList<>();
@@ -84,32 +87,20 @@ public class DetailActivity extends AppCompatActivity {
         playFrom = m.playFrom;
         sourceKey = m.sourceKey;
         sourceName = m.sourceName;
+        sourceUrl = m.sourceUrl;
+        director = m.director;
+        actor = m.actor;
         vodId = m.id;
 
         ((TextView) findViewById(R.id.title)).setText(name);
-
-        StringBuilder meta = new StringBuilder();
-        if (!year.isEmpty()) {
-            meta.append(year);
-        }
-        if (!area.isEmpty()) {
-            meta.append(meta.length() > 0 ? " · " : "").append(area);
-        }
-        if (!type.isEmpty()) {
-            meta.append(meta.length() > 0 ? " · " : "").append(type);
-        }
-        if (!remarks.isEmpty()) {
-            meta.append(meta.length() > 0 ? " · " : "").append(remarks);
-        }
-        ((TextView) findViewById(R.id.meta)).setText(meta.toString());
-
-        String sourceLine = "来源：" + sourceName;
-        ((TextView) findViewById(R.id.source)).setText(sourceLine);
-        ((TextView) findViewById(R.id.content)).setText(stripHtml(content));
+        ((TextView) findViewById(R.id.source)).setText("来源：" + sourceName);
 
         Sources.Source src = Sources.byKey(sourceKey);
+        if (src == null && !sourceUrl.isEmpty()) {
+            src = new Sources.Source(sourceKey, sourceName, sourceUrl, false, "", true);
+        }
         source = src;
-        ImageLoader.load((ImageView) findViewById(R.id.poster), pic, src == null ? null : src.origin() + "/");
+        renderMetadata();
 
         preloadedMirrors = MovieExtras.mirrorsFromIntent(getIntent());
         if (preloadedMirrors == null) {
@@ -142,6 +133,103 @@ public class DetailActivity extends AppCompatActivity {
             return;
         }
         renderLines();
+        if (Server.viaProxy() && Server.loggedIn() && source != null && !vodId.isEmpty()
+                && (content.isEmpty() || pic.isEmpty() || (director.isEmpty() && actor.isEmpty()))) {
+            enrichMetadata();
+        }
+    }
+
+    private void renderMetadata() {
+        StringBuilder meta = new StringBuilder();
+        if (!year.isEmpty()) {
+            meta.append(year);
+        }
+        if (!area.isEmpty()) {
+            meta.append(meta.length() > 0 ? " · " : "").append(area);
+        }
+        if (!type.isEmpty()) {
+            meta.append(meta.length() > 0 ? " · " : "").append(type);
+        }
+        if (!remarks.isEmpty()) {
+            meta.append(meta.length() > 0 ? " · " : "").append(remarks);
+        }
+        ((TextView) findViewById(R.id.meta)).setText(meta.toString());
+
+        StringBuilder desc = new StringBuilder();
+        if (!director.isEmpty()) {
+            desc.append("导演：").append(director);
+        }
+        if (!actor.isEmpty()) {
+            if (desc.length() > 0) {
+                desc.append("\n");
+            }
+            desc.append("主演：").append(actor);
+        }
+        String cleanBody = stripHtml(content);
+        if (!cleanBody.isEmpty()) {
+            if (desc.length() > 0) {
+                desc.append("\n\n");
+            }
+            desc.append(cleanBody);
+        }
+        ((TextView) findViewById(R.id.content)).setText(desc.toString());
+        ImageLoader.load((ImageView) findViewById(R.id.poster), pic, source == null ? null : source.origin() + "/");
+    }
+
+    private void applyMissingMetadata(Api.Movie resolved) {
+        if (resolved == null) {
+            return;
+        }
+        boolean changed = false;
+        if (pic.isEmpty() && resolved.pic != null && !resolved.pic.isEmpty()) {
+            pic = resolved.pic;
+            changed = true;
+        }
+        if (content.trim().isEmpty() && resolved.content != null && !resolved.content.isEmpty()) {
+            content = resolved.content;
+            changed = true;
+        }
+        if (year.isEmpty() && resolved.year != null && !resolved.year.isEmpty()) {
+            year = resolved.year;
+            changed = true;
+        }
+        if (area.isEmpty() && resolved.area != null && !resolved.area.isEmpty()) {
+            area = resolved.area;
+            changed = true;
+        }
+        if (type.isEmpty() && resolved.type != null && !resolved.type.isEmpty()) {
+            type = resolved.type;
+            changed = true;
+        }
+        if (remarks.isEmpty() && resolved.remarks != null && !resolved.remarks.isEmpty()) {
+            remarks = resolved.remarks;
+            changed = true;
+        }
+        if (director.isEmpty() && resolved.director != null && !resolved.director.isEmpty()) {
+            director = resolved.director;
+            changed = true;
+        }
+        if (actor.isEmpty() && resolved.actor != null && !resolved.actor.isEmpty()) {
+            actor = resolved.actor;
+            changed = true;
+        }
+        if (changed) {
+            renderMetadata();
+        }
+    }
+
+    private void enrichMetadata() {
+        try {
+            detailFuture = AppExecutors.network().submit(() -> {
+                final Api.Movie resolved = Api.detailInfo(source, vodId);
+                AppExecutors.postMain(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        applyMissingMetadata(resolved);
+                    }
+                });
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     @Override
@@ -223,11 +311,7 @@ public class DetailActivity extends AppCompatActivity {
                     if (resolved != null && resolved.playUrl != null && !resolved.playUrl.isEmpty()) {
                         playUrl = resolved.playUrl;
                         playFrom = resolved.playFrom == null ? "" : resolved.playFrom;
-                        if ((content == null || content.trim().isEmpty())
-                                && resolved.content != null && !resolved.content.isEmpty()) {
-                            content = resolved.content;
-                            ((TextView) findViewById(R.id.content)).setText(stripHtml(content));
-                        }
+                        applyMissingMetadata(resolved);
                         lines = Api.parseLines(playUrl, playFrom);
                         if (lines.isEmpty()) {
                             episodesLabel.setText("没有可播放的剧集");
@@ -235,6 +319,7 @@ public class DetailActivity extends AppCompatActivity {
                             renderLines();
                         }
                     } else {
+                        applyMissingMetadata(resolved);
                         episodesLabel.setText("没有可播放的剧集");
                     }
                 });
@@ -345,11 +430,54 @@ public class DetailActivity extends AppCompatActivity {
         final String wanted = Api.normalizeTitle(name);
         switchBtn.setText("正在找其他源…");
 
-        final List<Future<List<Api.Movie>>> currentFutures = new ArrayList<>();
+        final List<Sources.Source> enabled = new ArrayList<>();
         for (Sources.Source s : Sources.ALL) {
-            if (!Prefs.isEnabled(this, s)) {
-                continue;
+            if (Prefs.isEnabled(this, s)) {
+                enabled.add(s);
             }
+        }
+        if (Server.viaProxy() && Server.loggedIn() && !enabled.isEmpty()) {
+            try {
+                final Future<?> f = AppExecutors.network().submit(() -> {
+                    Api.AggregateResult agg = Api.aggregateSearch(name, enabled);
+                    if (agg.ok) {
+                        List<Api.Movie> matched = new ArrayList<>();
+                        for (Api.Movie m : agg.items) {
+                            if (Api.normalizeTitle(m.name).equals(wanted)) {
+                                matched.add(m);
+                            }
+                        }
+                        AppExecutors.postMain(() -> {
+                            if (isFinishing() || isDestroyed() || !searchingSources) {
+                                return;
+                            }
+                            searchingSources = false;
+                            if (preloadedMirrors.size() > 1) {
+                                switchBtn.setText("换源 (" + preloadedMirrors.size() + ")");
+                            } else {
+                                switchBtn.setText(R.string.switch_source);
+                            }
+                            showSources(matched, false);
+                        });
+                        return;
+                    }
+                    AppExecutors.postMain(() -> {
+                        if (!isFinishing() && !isDestroyed() && searchingSources) {
+                            searchAllSourcesPerSource(wanted, enabled);
+                        }
+                    });
+                });
+                detailFuture = f;
+                return;
+            } catch (RejectedExecutionException ignored) {
+            }
+        }
+        searchAllSourcesPerSource(wanted, enabled);
+    }
+
+    private void searchAllSourcesPerSource(String wanted, List<Sources.Source> enabled) {
+        final List<Future<List<Api.Movie>>> currentFutures = new ArrayList<>();
+        for (Sources.Source s : enabled) {
             try {
                 currentFutures.add(AppExecutors.network().submit(() -> {
                     List<Api.Movie> matched = new ArrayList<>();

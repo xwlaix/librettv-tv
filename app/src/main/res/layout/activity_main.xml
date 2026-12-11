@@ -1,126 +1,126 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
     android:background="@color/bg">
 
     <LinearLayout
-        android:id="@+id/top_bar"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
-        android:background="@color/panel"
-        android:paddingStart="20dp"
-        android:paddingEnd="20dp"
-        android:paddingTop="12dp"
-        android:paddingBottom="12dp">
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/app_name"
-            android:textColor="@color/text"
-            android:textSize="22sp"
-            android:textStyle="bold"
-            android:layout_marginEnd="20dp" />
-
-        <EditText
-            android:id="@+id/search"
-            style="@style/LibreTv.Input"
-            android:layout_width="0dp"
-            android:layout_height="42dp"
-            android:layout_weight="1"
-            android:hint="@string/search_hint"
-            android:textSize="15sp"
-            android:imeOptions="actionSearch"
-            android:inputType="text"
-            android:singleLine="true"
-            android:focusableInTouchMode="false" />
-
-        <Button
-            android:id="@+id/search_btn"
-            style="@style/LibreTv.Button.Primary"
-            android:layout_width="wrap_content"
-            android:layout_height="42dp"
-            android:layout_marginStart="10dp"
-            android:text="@string/search" />
-
-        <Button
-            android:id="@+id/more_btn"
-            style="@style/LibreTv.Button.Secondary"
-            android:layout_width="wrap_content"
-            android:layout_height="42dp"
-            android:layout_marginStart="10dp"
-            android:text="@string/load_more"
-            android:minWidth="0dp"
-            android:paddingStart="14dp"
-            android:paddingEnd="14dp"
-            android:visibility="gone" />
-
-        <Button
-            android:id="@+id/clear_btn"
-            style="@style/LibreTv.Button.Danger"
-            android:layout_width="wrap_content"
-            android:layout_height="42dp"
-            android:layout_marginStart="10dp"
-            android:text="@string/clear_history"
-            android:minWidth="0dp"
-            android:paddingStart="14dp"
-            android:paddingEnd="14dp"
-            android:visibility="gone" />
-
-        <!-- The collector list lives behind this compact icon button: less visual clutter and less accidental hits. -->
-        <ImageButton
-            android:id="@+id/sources_btn"
-            android:layout_width="42dp"
-            android:layout_height="42dp"
-            android:layout_marginStart="10dp"
-            android:background="@drawable/bg_btn_secondary"
-            android:src="@drawable/ic_sources"
-            android:scaleType="centerInside"
-            android:padding="9dp"
-            android:contentDescription="@string/sources"
-            android:focusable="true"
-            android:stateListAnimator="@null" />
-    </LinearLayout>
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="@color/divider" />
-
-    <HorizontalScrollView
-        android:id="@+id/tab_bar_scroll"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:paddingStart="20dp"
-        android:paddingEnd="20dp"
-        android:paddingTop="8dp"
-        android:paddingBottom="6dp"
-        android:focusable="false"
-        android:descendantFocusability="afterDescendants"
-        android:scrollbars="none"
-        android:visibility="gone">
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
         <LinearLayout
-            android:id="@+id/tab_bar"
-            android:layout_width="wrap_content"
+            android:id="@+id/top_bar"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
-            android:gravity="center_vertical" />
-    </HorizontalScrollView>
+            android:gravity="center_vertical"
+            android:background="@color/panel"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:paddingTop="12dp"
+            android:paddingBottom="12dp">
 
-    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/app_name"
+                android:textColor="@color/text"
+                android:textSize="22sp"
+                android:textStyle="bold"
+                android:layout_marginEnd="20dp" />
+
+            <EditText
+                android:id="@+id/search"
+                style="@style/LibreTv.Input"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_weight="1"
+                android:hint="@string/search_hint"
+                android:textSize="15sp"
+                android:imeOptions="actionSearch"
+                android:inputType="text"
+                android:singleLine="true"
+                android:focusableInTouchMode="false" />
+
+            <Button
+                android:id="@+id/search_btn"
+                style="@style/LibreTv.Button.Primary"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginStart="10dp"
+                android:text="@string/search" />
+
+            <Button
+                android:id="@+id/more_btn"
+                style="@style/LibreTv.Button.Secondary"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginStart="10dp"
+                android:text="@string/load_more"
+                android:minWidth="0dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/clear_btn"
+                style="@style/LibreTv.Button.Danger"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginStart="10dp"
+                android:text="@string/clear_history"
+                android:minWidth="0dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:visibility="gone" />
+
+            <!-- The collector list lives behind this compact icon button: less visual clutter and less accidental hits. -->
+            <ImageButton
+                android:id="@+id/sources_btn"
+                android:layout_width="42dp"
+                android:layout_height="42dp"
+                android:layout_marginStart="10dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:src="@drawable/ic_sources"
+                android:scaleType="centerInside"
+                android:padding="9dp"
+                android:contentDescription="@string/sources"
+                android:focusable="true"
+                android:stateListAnimator="@null" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/divider" />
+
+        <HorizontalScrollView
+            android:id="@+id/tab_bar_scroll"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:paddingTop="8dp"
+            android:paddingBottom="6dp"
+            android:focusable="false"
+            android:descendantFocusability="afterDescendants"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/tab_bar"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical" />
+        </HorizontalScrollView>
 
         <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/results"
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
             android:clipToPadding="false"
             android:focusable="false"
             android:focusableInTouchMode="false"
@@ -129,102 +129,113 @@
             android:padding="10dp" />
 
         <View
-            android:id="@+id/dim"
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="#B3000000"
-            android:clickable="true"
-            android:focusable="false"
-            android:visibility="gone" />
+            android:layout_height="1dp"
+            android:background="@color/divider" />
 
-        <LinearLayout
-            android:id="@+id/drawer"
-            android:layout_width="380dp"
-            android:layout_height="match_parent"
-            android:layout_gravity="end"
-            android:orientation="vertical"
-            android:background="@drawable/bg_drawer"
-            android:paddingStart="15dp"
-            android:paddingEnd="14dp"
-            android:paddingTop="12dp"
-            android:paddingBottom="10dp"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginBottom="4dp">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="@string/sources"
-                    android:textColor="@color/text"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-
-                <Button
-                    android:id="@+id/all_on"
-                    style="@style/LibreTv.Button.Small"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:text="@string/sources_all_on" />
-
-                <Button
-                    android:id="@+id/all_off"
-                    style="@style/LibreTv.Button.Small"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginStart="6dp"
-                    android:text="@string/sources_all_off" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/source_count"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:textColor="@color/text_dim"
-                android:textSize="12sp"
-                android:layout_marginBottom="6dp" />
-
-            <TextView
-                android:id="@+id/source_hint"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="@string/source_hint"
-                android:textColor="@color/text_dim"
-                android:textSize="10sp"
-                android:alpha="0.75"
-                android:layout_marginBottom="6dp" />
-
-            <androidx.recyclerview.widget.RecyclerView
-                android:id="@+id/sources"
-                android:layout_width="match_parent"
-                android:layout_height="0dp"
-                android:layout_weight="1"
-                android:focusable="false" />
-        </LinearLayout>
-    </FrameLayout>
+        <TextView
+            android:id="@+id/status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/panel"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:paddingTop="7dp"
+            android:paddingBottom="8dp"
+            android:textColor="@color/text_dim"
+            android:textSize="13sp"
+            android:maxLines="2"
+            android:ellipsize="end" />
+    </LinearLayout>
 
     <View
+        android:id="@+id/dim"
         android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="@color/divider" />
+        android:layout_height="match_parent"
+        android:background="#B804070D"
+        android:clickable="true"
+        android:focusable="false"
+        android:visibility="gone" />
 
-    <TextView
-        android:id="@+id/status"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@color/panel"
-        android:paddingStart="20dp"
-        android:paddingEnd="20dp"
-        android:paddingTop="7dp"
-        android:paddingBottom="8dp"
-        android:textColor="@color/text_dim"
-        android:textSize="13sp"
-        android:maxLines="2"
-        android:ellipsize="end" />
-</LinearLayout>
+    <LinearLayout
+        android:id="@+id/drawer"
+        android:layout_width="380dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="end"
+        android:orientation="vertical"
+        android:background="@drawable/bg_drawer"
+        android:clickable="true"
+        android:focusable="false"
+        android:descendantFocusability="afterDescendants"
+        android:paddingStart="18dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="16dp"
+        android:paddingBottom="14dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:layout_marginBottom="6dp">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/sources"
+                android:textColor="@color/text"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/all_on"
+                style="@style/LibreTv.Button.Small"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:text="@string/sources_all_on" />
+
+            <Button
+                android:id="@+id/all_off"
+                style="@style/LibreTv.Button.Small"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_marginStart="6dp"
+                android:text="@string/sources_all_off" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/source_count"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/text_dim"
+            android:textSize="12sp"
+            android:layout_marginBottom="4dp" />
+
+        <TextView
+            android:id="@+id/source_hint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/source_hint"
+            android:textColor="@color/text_dim"
+            android:textSize="10sp"
+            android:alpha="0.75"
+            android:layout_marginBottom="10dp" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/divider"
+            android:layout_marginBottom="8dp" />
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/sources"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:clipToPadding="false"
+            android:focusable="false"
+            android:descendantFocusability="afterDescendants" />
+    </LinearLayout>
+</FrameLayout>

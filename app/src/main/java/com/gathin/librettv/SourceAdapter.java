@@ -11,7 +11,11 @@ import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * The collector list inside the slide-over drawer. A row shows the site's contents, while the
@@ -63,6 +67,7 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     private static final int TYPE_DOUBAN = 7;
     private static final int TYPE_LIVE = 8;
     private static final int TYPE_SCAN = 9;
+    private static final int TYPE_MIRROR_TOGGLE = 10;
     private static final Object ALL_ROW = new Object();
     private static final Object HISTORY_ROW = new Object();
     private static final Object CATEGORY_ROW = new Object();
@@ -71,11 +76,15 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     private static final Object DOUBAN_ROW = new Object();
     private static final Object LIVE_ROW = new Object();
     private static final Object SCAN_ROW = new Object();
+    private static final Object MIRROR_TOGGLE_ROW = new Object();
 
     private final Context context;
     private final Callbacks callbacks;
     private final List<Object> items = new ArrayList<>();
+    private final Map<String, Integer> mirrorCounts = new HashMap<>();
     private RecyclerView list;
+    private boolean mirrorsExpanded = false;
+    private int mirrorCount = 0;
 
     SourceAdapter(Context context, Callbacks callbacks) {
         this.context = context;
@@ -89,6 +98,9 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
 
     private void build() {
         items.clear();
+        mirrorCounts.clear();
+        mirrorCount = 0;
+
         items.add(DOUBAN_ROW);
         items.add(LIVE_ROW);
         items.add(HISTORY_ROW);
@@ -97,11 +109,51 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         items.add(SYNC_ROW);
         items.add(SETTINGS_ROW);
         items.add(ALL_ROW);
-        items.addAll(Sources.NORMAL);
+
+        List<Sources.Source> primaryNormal = new ArrayList<>();
+        List<Sources.Source> mirrorNormal = new ArrayList<>();
+        Set<String> primaryKeys = new HashSet<>();
+        for (Sources.Source s : Sources.NORMAL) {
+            if (!s.isMirror()) {
+                primaryNormal.add(s);
+                primaryKeys.add(s.key);
+            }
+        }
+        for (Sources.Source s : Sources.NORMAL) {
+            if (s.isMirror()) {
+                mirrorNormal.add(s);
+                String ref = s.mirrorOf;
+                if (primaryKeys.contains(ref)) {
+                    incrementMirrorCount(ref);
+                } else {
+                    for (Sources.Source p : primaryNormal) {
+                        if (p.name.equalsIgnoreCase(ref) || p.key.equalsIgnoreCase(ref)) {
+                            incrementMirrorCount(p.key);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        mirrorCount = mirrorNormal.size();
+        items.addAll(primaryNormal);
+        if (mirrorCount > 0) {
+            items.add(MIRROR_TOGGLE_ROW);
+            if (mirrorsExpanded) {
+                items.addAll(mirrorNormal);
+            }
+        } else {
+            mirrorsExpanded = false;
+        }
         if (!Sources.ADULT.isEmpty()) {
             items.add("成人站（默认关闭）");
             items.addAll(Sources.ADULT);
         }
+    }
+
+    private void incrementMirrorCount(String key) {
+        Integer cur = mirrorCounts.get(key);
+        mirrorCounts.put(key, cur == null ? 1 : cur + 1);
     }
 
     void refresh() {
@@ -142,6 +194,9 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         if (item == ALL_ROW) {
             return TYPE_ALL;
         }
+        if (item == MIRROR_TOGGLE_ROW) {
+            return TYPE_MIRROR_TOGGLE;
+        }
         if (item == HISTORY_ROW) {
             return TYPE_HISTORY;
         }
@@ -169,9 +224,11 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         final SourceVH vh = (SourceVH) holder;
         Object item = items.get(position);
         if (item instanceof String) {
+            vh.itemView.setAlpha(1.0f);
             vh.name.setText((String) item);
             vh.name.setTextColor(context.getColor(R.color.text_dim));
             vh.mark.setText("");
+            vh.badge.setVisibility(View.GONE);
             vh.state.setVisibility(View.GONE);
             vh.itemView.setFocusable(false);
             vh.itemView.setClickable(false);
@@ -218,9 +275,26 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
                     () -> callbacks.onSelect(null));
             return;
         }
+        if (item == MIRROR_TOGGLE_ROW) {
+            String label = (mirrorsExpanded ? "收起备用镜像 (" : "展开备用镜像 (") + mirrorCount + ")";
+            bindActionRow(vh, label, mirrorsExpanded ? "▾" : "▸", false, () -> {
+                mirrorsExpanded = !mirrorsExpanded;
+                refresh();
+                int togglePos = items.indexOf(MIRROR_TOGGLE_ROW);
+                if (togglePos >= 0 && list != null) {
+                    list.post(() -> {
+                        RecyclerView.ViewHolder target = list.findViewHolderForAdapterPosition(togglePos);
+                        if (target != null) {
+                            target.itemView.requestFocus();
+                        }
+                    });
+                }
+            });
+            return;
+        }
 
         final Sources.Source s = (Sources.Source) item;
-        vh.name.setText(s.name);
+        vh.name.setText(s.isMirror() ? "↳ " + s.name : s.name);
         boolean on = Prefs.isEnabled(context, s);
         vh.mark.setText(on ? "✓" : "—");
         vh.mark.setTextColor(context.getColor(on ? R.color.ok : R.color.text_dim));
@@ -228,8 +302,37 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
         vh.state.setText(on ? "开" : "关");
         vh.itemView.setNextFocusRightId(R.id.state);
 
+        StringBuilder badgeSb = new StringBuilder();
+        if (!s.qualityLabel.isEmpty()) {
+            badgeSb.append(s.qualityLabel);
+        }
+        Integer mCount = mirrorCounts.get(s.key);
+        if (mCount != null && mCount > 0) {
+            if (badgeSb.length() > 0) {
+                badgeSb.append(" · ");
+            }
+            badgeSb.append('+').append(mCount).append("镜像");
+        }
+        if (s.isUnhealthy()) {
+            if (badgeSb.length() > 0) {
+                badgeSb.append(" · ");
+            }
+            badgeSb.append("异常");
+        }
+        if (badgeSb.length() > 0) {
+            vh.badge.setText(badgeSb.toString());
+            vh.badge.setVisibility(View.VISIBLE);
+            boolean highlightQuality = !s.isUnhealthy()
+                    && ("4K".equals(s.qualityLabel) || "1080P".equals(s.qualityLabel));
+            vh.badge.setTextColor(context.getColor(highlightQuality ? R.color.accent : R.color.text_dim));
+        } else {
+            vh.badge.setVisibility(View.GONE);
+        }
+
         boolean sel = callbacks.isSourceSelected(s);
-        vh.name.setTextColor(context.getColor(sel ? R.color.accent : R.color.text));
+        vh.itemView.setAlpha(s.isUnhealthy() ? 0.5f : 1.0f);
+        vh.name.setTextColor(context.getColor(
+                sel ? R.color.accent : (s.isUnhealthy() ? R.color.text_dim : R.color.text)));
         vh.itemView.setBackgroundResource(sel ? R.drawable.bg_source_sel : R.drawable.bg_source);
 
         vh.state.setOnClickListener(v -> {
@@ -244,9 +347,11 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     }
 
     private void bindActionRow(SourceVH vh, String label, String mark, boolean active, Runnable action) {
+        vh.itemView.setAlpha(1.0f);
         vh.name.setText(label);
         vh.mark.setText(mark);
         vh.mark.setTextColor(context.getColor(R.color.accent));
+        vh.badge.setVisibility(View.GONE);
         vh.state.setVisibility(View.GONE);
         vh.state.setOnClickListener(null);
         vh.itemView.setNextFocusRightId(View.NO_ID);
@@ -327,12 +432,14 @@ final class SourceAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> 
     static class SourceVH extends RecyclerView.ViewHolder {
         final TextView mark;
         final TextView name;
+        final TextView badge;
         final TextView state;
 
         SourceVH(View v) {
             super(v);
             mark = v.findViewById(R.id.mark);
             name = v.findViewById(R.id.name);
+            badge = v.findViewById(R.id.badge);
             state = v.findViewById(R.id.state);
         }
     }

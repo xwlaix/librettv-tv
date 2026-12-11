@@ -28,14 +28,23 @@ public final class Prefs {
         return new Server.Store() {
             @Override
             public String get(String key, String def) {
-                return prefs(c).getString(key, def);
+                String raw = prefs(c).getString(key, def);
+                if (isSecretKey(key)) {
+                    return SecretStore.decrypt(raw, def);
+                }
+                return raw;
             }
 
             @Override
             public void put(String key, String value) {
-                prefs(c).edit().putString(key, value).apply();
+                String stored = isSecretKey(key) ? SecretStore.encrypt(value) : value;
+                prefs(c).edit().putString(key, stored).apply();
             }
         };
+    }
+
+    private static boolean isSecretKey(String key) {
+        return Server.K_PASSWORD.equals(key) || Server.K_COOKIE.equals(key);
     }
 
     /** Keeps the collector list of the last sync, so the app starts with it even when offline. */
@@ -83,7 +92,12 @@ public final class Prefs {
         for (Sources.Source s : Sources.ALL) {
             if (known.add(s.key)) {
                 changed = true;
-                if (!s.adult) {
+                String legacyKey = Sources.urlKeyOf(s.api);
+                if (!legacyKey.equals(s.key) && known.contains(legacyKey)) {
+                    if (enabled.contains(legacyKey)) {
+                        enabled.add(s.key);
+                    }
+                } else if (!s.adult) {
                     enabled.add(s.key);
                 }
             }

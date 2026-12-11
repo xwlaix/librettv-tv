@@ -162,6 +162,7 @@ public class MainActivity extends AppCompatActivity {
         sourcesBtn = findViewById(R.id.sources_btn);
         topBar = findViewById(R.id.top_bar);
         tabBarScroll = findViewById(R.id.tab_bar_scroll);
+        tabBarScroll.setFocusable(false);
         tabBar = findViewById(R.id.tab_bar);
         dim = findViewById(R.id.dim);
         drawer = findViewById(R.id.drawer);
@@ -248,7 +249,7 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onSync() {
-                syncSources();
+                syncSources(true);
             }
 
             @Override
@@ -533,7 +534,7 @@ public class MainActivity extends AppCompatActivity {
         }
         query = preset == null ? "" : preset.trim();
         lastSourceSignature = sourceSignature();
-        syncSources();
+        syncSources(false);
     }
 
     @Override
@@ -647,8 +648,15 @@ public class MainActivity extends AppCompatActivity {
             drawerReturnView = getCurrentFocus();
         }
         drawerOpen = true;
+        dim.animate().cancel();
+        drawer.animate().cancel();
+        dim.setAlpha(0f);
         dim.setVisibility(View.VISIBLE);
+        dim.animate().alpha(1f).setDuration(160).start();
+        int width = drawer.getWidth() > 0 ? drawer.getWidth() : dp(380);
+        drawer.setTranslationX(width);
         drawer.setVisibility(View.VISIBLE);
+        drawer.animate().translationX(0f).setDuration(180).start();
         setBehindFocusable(false);
         sourceAdapter.refresh();
         sourceList.post(() -> focusSourceList());
@@ -667,7 +675,11 @@ public class MainActivity extends AppCompatActivity {
         drawerReturnGridPos = RecyclerView.NO_POSITION;
         drawerReturnView = null;
         drawerOpen = false;
+        dim.animate().cancel();
+        drawer.animate().cancel();
+        dim.setAlpha(1f);
         dim.setVisibility(View.GONE);
+        drawer.setTranslationX(0f);
         drawer.setVisibility(View.GONE);
         setBehindFocusable(true);
         if (!restoreFocus) {
@@ -790,9 +802,33 @@ public class MainActivity extends AppCompatActivity {
                 tabBar.getChildAt(i).setFocusable(enabled);
             }
         }
+        if (tabBarScroll instanceof ViewGroup) {
+            tabBarScroll.setFocusable(false);
+            ((ViewGroup) tabBarScroll).setDescendantFocusability(enabled
+                    ? ViewGroup.FOCUS_AFTER_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
         results.setFocusable(false);
         results.setDescendantFocusability(enabled
                 ? ViewGroup.FOCUS_AFTER_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (drawerOpen && event.getAction() == KeyEvent.ACTION_DOWN
+                && drawer != null && !drawer.hasFocus()) {
+            int code = event.getKeyCode();
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                closeDrawer(true);
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_UP
+                    || code == KeyEvent.KEYCODE_DPAD_DOWN
+                    || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                focusSourceList();
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
@@ -890,10 +926,10 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /** Pulls the collector list from the LibreTV instance and swaps it in. */
-    private void syncSources() {
+    private void syncSources(boolean force) {
         status.setText("正在从实例同步数据源…");
         AppExecutors.network().execute(() -> {
-            final Server.Sync r = Server.syncSources();
+            final Server.Sync r = Server.syncSources(force);
             AppExecutors.postMain(() -> {
                 if (isFinishing() || isDestroyed()) {
                     return;
@@ -909,26 +945,33 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 StringBuilder note = new StringBuilder();
-                if (r.sources.isEmpty()) {
-                    Sources.apply(null, false);
-                    Prefs.saveRemote(this, r.sources);
-                    note.append("实例未配置数据源 · 沿用内置 ").append(Sources.ALL.size()).append(" 个源");
+                if (r.notModified) {
+                    if (Sources.ALL.isEmpty() && !r.sources.isEmpty()) {
+                        Sources.apply(r.sources, Server.mergeBuiltin());
+                    }
+                    note.append("实例 ").append(r.sources.size()).append(" 个源（缓存有效）");
                 } else {
-                    Sources.apply(r.sources, Server.mergeBuiltin());
-                    Prefs.saveRemote(this, r.sources);
-                    note.append("实例 ").append(r.sources.size()).append(" 个源");
-                    if (!r.listUrl.isEmpty()) {
-                        note.append(r.listUrl.startsWith("https://") ? "（外网清单）" : "（局域网清单）");
-                    } else if (r.fromSubscriptions > 0) {
-                        note.append("（订阅 ").append(r.fromSubscriptions).append("）");
+                    if (r.sources.isEmpty()) {
+                        Sources.apply(null, false);
+                        Prefs.saveRemote(this, r.sources);
+                        note.append("实例未配置数据源 · 沿用内置 ").append(Sources.ALL.size()).append(" 个源");
+                    } else {
+                        Sources.apply(r.sources, Server.mergeBuiltin());
+                        Prefs.saveRemote(this, r.sources);
+                        note.append("实例 ").append(r.sources.size()).append(" 个源");
+                        if (!r.listUrl.isEmpty()) {
+                            note.append(r.listUrl.startsWith("https://") ? "（外网清单）" : "（局域网清单）");
+                        } else if (r.fromSubscriptions > 0) {
+                            note.append("（订阅 ").append(r.fromSubscriptions).append("）");
+                        }
+                        if (r.subscriptionsFailed > 0) {
+                            note.append(" · ").append(r.subscriptionsFailed).append(" 个订阅读取失败");
+                        }
                     }
-                    if (r.subscriptionsFailed > 0) {
-                        note.append(" · ").append(r.subscriptionsFailed).append(" 个订阅读取失败");
-                    }
+                    Prefs.saveRemoteLive(this, r.liveList);
+                    Prefs.loadLiveSources(this);
+                    liveCache.clear();
                 }
-                Prefs.saveRemoteLive(this, r.liveList);
-                Prefs.loadLiveSources(this);
-                liveCache.clear();
                 if (!LiveSources.ALL.isEmpty()) {
                     note.append(" · 直播源 ").append(LiveSources.ALL.size()).append(" 个");
                 }
@@ -1021,7 +1064,7 @@ public class MainActivity extends AppCompatActivity {
             if (ok) {
                 status.setText("已登录");
                 updateSourceCount();
-                syncSources();
+                syncSources(true);
             } else {
                 status.setText("登录失败：密码错误，或实例没有设置 PASSWORD");
             }
@@ -1051,7 +1094,7 @@ public class MainActivity extends AppCompatActivity {
 
         @Override
         public void onSyncRequested() {
-            syncSources();
+            syncSources(true);
         }
 
         @Override
@@ -1131,11 +1174,11 @@ public class MainActivity extends AppCompatActivity {
                                 }
                                 status.setText(ok ? "已登录，正在同步数据源…" : "登录失败：密码错误");
                                 updateSourceCount();
-                                syncSources();
+                                syncSources(true);
                             });
                         });
                     } else {
-                        syncSources();
+                        syncSources(true);
                     }
                 });
             }
@@ -1889,7 +1932,44 @@ public class MainActivity extends AppCompatActivity {
             status.setText("没有启用任何采集站");
             return;
         }
+        if (!next.isEmpty() && Server.viaProxy() && Server.loggedIn()) {
+            status.setText("正在通过实例聚合搜索 " + active.size() + " 个源…");
+            AppExecutors.network().execute(() -> {
+                final Api.AggregateResult agg = Api.aggregateSearch(next, active);
+                AppExecutors.postMain(() -> {
+                    if (gen != generation) {
+                        return;
+                    }
+                    if (!agg.ok) {
+                        mergedSearchPerSource(gen, next, active);
+                        return;
+                    }
+                    for (Api.Movie m : agg.items) {
+                        add(m);
+                    }
+                    posterAdapter.syncMerged(new ArrayList<>(found.values()));
+                    int usable = agg.succeededSourceKeys.size();
+                    int failedCount = agg.failedCount;
+                    int emptyCount = Math.max(0, active.size() - usable - failedCount);
+                    status.setText("已返回 " + found.size() + " 条 · " + usable + "/" + active.size()
+                            + " 个源可用" + (emptyCount > 0 ? " · " + emptyCount + " 个源无结果" : "")
+                            + (failedCount > 0 ? " · " + failedCount + " 个源连不上" : ""));
+                    if (!found.isEmpty()) {
+                        focusGridIfInitial();
+                    }
+                    View current = getCurrentFocus();
+                    if (!imeOpen && !drawerOpen && (current == null || current == search)) {
+                        focusGrid();
+                    }
+                });
+            });
+            return;
+        }
         status.setText((next.isEmpty() ? "正在加载 " : "正在搜索 ") + active.size() + " 个源…");
+        mergedSearchPerSource(gen, next, active);
+    }
+
+    private void mergedSearchPerSource(int gen, String next, List<Sources.Source> active) {
 
         final int[] done = {0};
         final int[] empty = {0};
@@ -2121,6 +2201,9 @@ public class MainActivity extends AppCompatActivity {
         m.playFrom = src.playFrom;
         m.sourceKey = src.sourceKey;
         m.sourceName = src.sourceName;
+        m.sourceUrl = src.sourceUrl;
+        m.director = src.director;
+        m.actor = src.actor;
         m.typeName = src.typeName;
         m.typeId = src.typeId;
         m.parentTypeId = src.parentTypeId;

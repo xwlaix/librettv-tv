@@ -5,6 +5,11 @@ import org.json.JSONObject;
 
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -28,6 +33,10 @@ public final class LiveSources {
         public final String key;
         public final String name;
         public final String url;
+        /**
+         * Optional EPG URL carried from the manifest for future compatibility.
+         * <p>Note: Live EPG schedule display is not currently supported in this client.
+         */
         public final String epg;
         public final boolean remote;
 
@@ -345,22 +354,109 @@ public final class LiveSources {
         return out;
     }
 
+    /** Parses {@code GET /api/live/playlist?url=} JSON payload into channel entries. */
+    public static List<Channel> parseInstancePlaylist(String json, String sourceName) {
+        List<Channel> out = new ArrayList<>();
+        if (json == null || json.trim().isEmpty()) {
+            return out;
+        }
+        try {
+            JSONObject obj = new JSONObject(json);
+            JSONArray channels = obj.optJSONArray("channels");
+            if (channels == null) {
+                return out;
+            }
+            String srcName = sourceName == null ? "" : sourceName.trim();
+            Set<String> seenUrls = new HashSet<>();
+            for (int i = 0; i < channels.length(); i++) {
+                JSONObject it = channels.optJSONObject(i);
+                if (it == null) {
+                    continue;
+                }
+                String url = optTrimmed(it, "url");
+                if (!isHttpUrl(url) || !seenUrls.add(url)) {
+                    continue;
+                }
+                String name = optTrimmed(it, "name");
+                if (name.isEmpty()) {
+                    name = optTrimmed(it, "rawName");
+                }
+                if (name.isEmpty()) {
+                    name = DEFAULT_CHANNEL_NAME;
+                }
+                String group = optTrimmed(it, "group");
+                if (group.isEmpty()) {
+                    group = DEFAULT_GROUP;
+                }
+                String logo = optTrimmed(it, "logo");
+                out.add(new Channel(name, url, group, logo, srcName));
+            }
+        } catch (Exception ignored) {
+            return new ArrayList<>();
+        }
+        return out;
+    }
+
     /** Fetches and parses channels for {@code src}, returning an empty list on failure. */
     public static List<Channel> fetchChannels(LiveSource src) {
         return fetchChannelsResult(src).channels;
     }
 
-    /** Fetches and parses channels for {@code src}, retaining any transport or HTTP error. */
+    /**
+     * Fetches and parses channels for {@code src}, preferring {@code /api/live/playlist?url=} when
+     * proxying and logged in, then falling back to raw playlist fetch with UTF-8/GBK decoding.
+     */
     public static FetchResult fetchChannelsResult(LiveSource src) {
         if (src == null || src.url == null || src.url.trim().isEmpty()) {
             return new FetchResult(Collections.emptyList(), "直播源地址为空");
         }
-        Server.Resp r = Server.fetch(src.url.trim(), null, "*/*");
+        String targetUrl = src.url.trim();
+        if (Server.viaProxy() && Server.loggedIn()) {
+            try {
+                String path = "/api/live/playlist?url=" + URLEncoder.encode(targetUrl, "UTF-8");
+                Server.Resp inst = Server.get(path);
+                if (inst.ok()) {
+                    List<Channel> parsed = parseInstancePlaylist(inst.body, src.name);
+                    if (!parsed.isEmpty()) {
+                        return new FetchResult(parsed, null);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        Server.Resp r = Server.fetch(targetUrl, null, "*/*");
         if (!r.ok()) {
             String err = (r.error != null && !r.error.isEmpty()) ? r.error : "HTTP " + r.code;
             return new FetchResult(Collections.emptyList(), err);
         }
-        return new FetchResult(parsePlaylist(r.body, src.name), null);
+        String playlist = (r.raw != null && r.raw.length > 0) ? decodePlaylistBytes(r.raw) : r.body;
+        return new FetchResult(parsePlaylist(playlist, src.name), null);
+    }
+
+    /** Decodes raw playlist bytes as strict UTF-8 (stripping BOM), falling back to GBK. */
+    public static String decodePlaylistBytes(byte[] raw) {
+        if (raw == null || raw.length == 0) {
+            return "";
+        }
+        int offset = 0;
+        int len = raw.length;
+        if (len >= 3 && (raw[0] & 0xff) == 0xEF && (raw[1] & 0xff) == 0xBB && (raw[2] & 0xff) == 0xBF) {
+            offset = 3;
+            len -= 3;
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(raw, offset, len))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            try {
+                return new String(raw, offset, len, Charset.forName("GBK"));
+            } catch (Exception ignored) {
+                return new String(raw, offset, len, StandardCharsets.UTF_8);
+            }
+        }
     }
 
     private static boolean isHttpUrl(String s) {

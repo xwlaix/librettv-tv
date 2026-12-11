@@ -4,12 +4,17 @@
 
 上游把 29 个采集源写死在 `Sources.java` 里，电视直接连采集站。当前版本在保留内置源兜底的基础上，支持接入自己部署的 LibreTV 实例：
 
-1. **点播与直播源来自动态发布的清单**：启动时按顺序读取配置的 `tv-sources.json` 清单地址（公开接口、不需要登录）。
+1. **点播与直播源来自动态发布的清单**：启动时按顺序读取配置的 `tv-sources.json` 清单地址（公开接口、不需要登录；推荐配置为 `http://<局域网地址>/tv-sources-lan.json,https://<外网地址>/tv-sources.json` 两条地址，实现家内含成人源二合一、出门回落公网主清单）。
+   清单支持 `ETag`（`If-None-Match` / `304 Not Modified`）与 `staleAfterMinutes` 缓存有效期内免重复全量拉取（抽屉「同步数据源」支持强制刷新）；支持消费源条目里的稳定 `key`/`id`（缺失时按源名称生成稳定标识，避免域名/镜像轮换重置开关）、`quality`（支持服务端 `landscape` + `score` 或清晰度字符串排序与角标）、`health.failStreak`（`>= 3` 自动置灰降权）以及 `mirrorOf`（抽屉默认折叠备用镜像）。
    清单里的 `instance.lan` / `instance.wan` 会自动更新本地记录的实例地址，因此网关更换地址也不用重装 App（若用户在设置中手动保存过地址，则以手动配置为准）；清单中的 `liveSources` 也会一并同步至电视直播频道，并与用户自定义的 M3U/TXT 直播源合并去重。
    清单读不到时退回实例自身的 `/api/status`（`DEFAULT_SOURCES` + `DEFAULT_SUBSCRIPTIONS`），再不行用本地缓存的源列表，最后兜底内置 29 个源。
-2. **采集与榜单请求经实例代理**：开启「采集请求经实例代理」（默认开）且已登录时，所有采集请求（搜索、片库、分类、详情、海报）均会转为
-   `GET /api/proxy?url=<采集站地址>`，由 NAS/服务端代抓，电视直连不上的源也能正常使用；豆瓣热门榜单直连失败或无结果时也会自动通过实例代理兜底；实例不可达时自动退回直连。
-3. **播放以电视直连为主，失败自动找实例**：点播与直播均优先直连播放；遇到失败/断流时，若开启代理回退可自动切 NAS `/api/proxy` 兜底（详见下文「播放」）。
+2. **聚合搜索、详情补全、豆瓣、直播解析与通用代理经实例优先**：开启「采集请求经实例代理」（默认开）且已登录时：
+   - 聚合搜片与详情页「全源重搜」优先调用单次 `POST /api/search` 完成服务端并发聚合，接口不可用时无缝退回逐源请求；
+   - 详情页剧集与简介/导演/主演/封面优先调用 `GET /api/detail?id=&source=`，兼容 HTML 提取与 `videoInfo` 异步补充；
+   - 豆瓣热门榜单优先调用 `GET /api/douban`，不可用时自动退回直连与 `/api/proxy`；
+   - 电视直播歌单优先调用 `GET /api/live/playlist?url=`，失败或内网/TXT 源时回退直接拉取并支持 UTF-8 / GBK 自动解码；
+   - 其余采集请求走 `GET /api/proxy?url=`；当代理返回非 2xx（如内网地址被 SSRF 拦截返回 `400` 等 `4xx`/`5xx`）或网络错误时自动回退电视直连（注：`/api/proxy` 当前不支持额外 `referer=` 传参，直连与播放均会自动携带源站 `Referer`）。
+3. **播放以电视直连为主，失败多底座代理回退**：点播与直播均优先直连播放；遇到失败/断流时，若开启代理回退可按「当前活跃 → 局域网 → 外网」顺序轮询实例 `/api/proxy` 地址重试（并携带 `Cookie` 与 `Referer`），避免离开家后因记住局域网底座而无法代理播放。
 
 ---
 
@@ -23,7 +28,7 @@
 # local.properties（不会被 git 提交）
 librettv.defaultUrl=https://your-instance.example.com
 librettv.defaultAlt=http://192.168.x.x:8000
-librettv.defaultSourcesUrls=http://192.168.x.x:8001/tv-sources.json,http://192.168.x.x:8000/tv-sources.json,https://your-instance.example.com/tv-sources.json
+librettv.defaultSourcesUrls=http://192.168.x.x:8000/tv-sources-lan.json,https://your-instance.example.com/tv-sources.json
 librettv.defaultPassword=
 ```
 
@@ -32,7 +37,7 @@ librettv.defaultPassword=
 - `librettv.defaultSourcesUrls`：源清单地址列表，英文逗号分隔，按顺序尝试；最近一次成功拉取的地址下次会自动排到最前（对应 `BuildConfig.DEFAULT_SOURCES_URLS`）
 - `librettv.defaultPassword`：实例访问密码（对应 `BuildConfig.DEFAULT_PASSWORD`）
 
-> **安全说明**：如果 `librettv.defaultPassword` **留空**，App 首次启动且需要代理访问受密码保护的实例时会自动弹出登录框，输入的密码仅保存在电视本机的应用私有存储（`SharedPreferences`）中。
+> **安全说明**：如果 `librettv.defaultPassword` **留空**，App 首次启动且需要代理访问受密码保护的实例时会自动弹出登录框；输入的密码与会话 Cookie 会优先经 `AndroidKeyStore`（AES-256-GCM）加密后保存在电视本机私有存储（`SharedPreferences`）中（老版本明文会在读取时自动兼容），设置弹窗密码框默认留空且不回显明文密码。
 > 如果在编译时填入了 `librettv.defaultPassword`，它仍会被编译进 `BuildConfig`，只适合本人或家庭内网自用构建，**切勿将含默认密码的 APK 对外分发**。
 
 ---
@@ -42,8 +47,8 @@ librettv.defaultPassword=
 - **全宽片库与桌面兼容**：片库海报墙占满全屏（列数随屏幕宽度自适应），状态文字位于底部；同时兼容 Android TV（`LEANBACK_LAUNCHER`）与普通手机/平板桌面（`LAUNCHER`）。
 - **豆瓣热门默认首页**：启动后默认展示「热门剧集 / 热门电影 / 热门动漫 / 热门综艺」豆瓣榜单海报（每页 20 部，滚动触底自动加载更多），点海报一键全网聚合找片（返回键可退回豆瓣首页）；若豆瓣暂不可用则无缝回退合并片库。
 - **跨源同名聚合与 0 秒换源**：聚合搜索按规范化片名合并同名多源卡片（显示 `N 个源`，不同 4 位年份分开）；详情页「换源 (N)」直接秒弹已预加载的全源列表，并提供「全源重搜」向其余启用源补查；进入详情页默认自动落焦「继续播放」或第 1 集。
-- **电视直播（IPTV / M3U）**：抽屉「📺 电视直播」直接盘活网关下发的 `liveSources` 以及设置/扫码传入的自定义 M3U/TXT 源，支持切换直播源、按 `group-title` 分组过滤与 `★ 收藏`（行内右键或点 `★/☆` 切换）。
-- **iPhone 扫码助手**：抽屉「📱 手机扫码（搜片/配源）」启动局域网轻量 HTTP 服务并生成二维码，同 Wi-Fi 下 iPhone 相机扫码即开网页，可远程推送搜片关键词与实例/直播源配置（密码框始终留空、不回显明文），免去遥控器输入。
+- **电视直播（IPTV / M3U）**：抽屉「📺 电视直播」直接盘活网关下发的 `liveSources` 以及设置/扫码传入的自定义 M3U/TXT 源（支持严格 UTF-8 与 GBK 编码自动回退），支持切换直播源、按 `group-title` 分组过滤与 `★ 收藏`（行内右键或点 `★/☆` 切换）。注：清单中的 `epg` 字段仅做解析保留，当前客户端暂不支持 EPG 节目单展示。
+- **iPhone 扫码助手**：抽屉「📱 手机扫码（搜片/配源）」启动局域网轻量 HTTP 服务并生成带一次性随机鉴权令牌（`?t=...`）的二维码（`LanHelperServer` 对所有页面与 `POST /api/search` / `POST /api/config` 校验令牌），同 Wi-Fi 下 iPhone 相机扫码即开网页，可远程推送搜片关键词与实例/直播源配置（密码框始终留空、不回显明文），免去遥控器输入。
 - **右侧滑出抽屉**：右上角「采集源 X/Y」按钮、遥控器 `MENU` 键、以及网格最右列或末尾条目按「右键」均可呼出右侧抽屉；抽屉内含「豆瓣热门」「电视直播」「继续观看」「影视分类」「手机扫码（搜片/配源）」「同步数据源」「实例设置」「全部采集站（合并）」「全部启用 / 全部关闭」以及各源单独开关。在抽屉任意行按「左键」可关闭抽屉并回到主视图。
 - **自动分页**：浏览豆瓣榜单、单源片库或分类片单时，滚动到底部两行以内自动加载下一页，单源/分类顶栏亦保留「更多」按钮。
 - **详情页**：
@@ -142,5 +147,6 @@ macOS / Linux 下先执行 `bash tools/restore-wrapper.sh`，再执行 `bash gra
 ## 已知限制
 
 - 经实例代理播放时，实例的 `/api/proxy` 单次上游超时受服务端配置限制（如默认 8 秒 `REQUEST_TIMEOUT`），大分片或慢源可能卡顿，也较占用 NAS 带宽与 CPU，能直连时建议保持「始终经实例代理」关闭。
-- 服务端实例通常只放行公网采集站/订阅地址，在实例侧订阅里填写内网地址可能被实例拒绝。
+- 服务端实例通常只放行公网采集站/订阅地址，在实例侧订阅里填写内网地址可能被实例拒绝（若电视在局域网内且代理返回 4xx/5xx，客户端会自动回退直连）。
+- 直播清单虽解析并保留 `epg` 字段，但客户端当前**暂不支持 EPG 节目单展示**。
 - 「iPhone 扫码助手」依赖手机与电视处于同一局域网 Wi-Fi 且未开启 AP/客户端隔离，若电视无局域网 IPv4 地址则无法从手机直连。

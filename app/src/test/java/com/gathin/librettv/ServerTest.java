@@ -289,6 +289,114 @@ public class ServerTest {
     }
 
     @Test
+    public void fetchFallsBackToDirectOnProxyNon2xxAndForwardsReferer() throws Exception {
+        AtomicReference<String> proxyReferer = new AtomicReference<>();
+        AtomicReference<String> directReferer = new AtomicReference<>();
+
+        MockHttpServer proxyServer = startServer(false, req -> {
+            if ("/api/proxy".equals(req.path)) {
+                proxyReferer.set(req.headers.get("referer"));
+                return MockResponse.text(400, "{\"error\":\"无效的 URL\"}");
+            }
+            return MockResponse.text(404, "not-found");
+        });
+        MockHttpServer lanCollector = startServer(false, req -> {
+            directReferer.set(req.headers.get("referer"));
+            return MockResponse.text(200, "{\"list\":[{\"vod_name\":\"内网直连成功\"}]}");
+        });
+
+        Server.setViaProxy(true);
+        store.put(Server.K_COOKIE, "ltv_session=active");
+        store.put(Server.K_URL, proxyServer.baseUrl());
+        store.put(Server.K_ALT, "");
+
+        String targetUrl = lanCollector.baseUrl() + "/api.php/provide/vod?ac=list";
+        Server.Resp resp = Server.fetch(targetUrl, "https://collector.example.com/", "application/json");
+
+        assertTrue(resp.ok());
+        assertEquals(200, resp.code);
+        assertTrue(resp.body.contains("内网直连成功"));
+        assertEquals("https://collector.example.com/", proxyReferer.get());
+        assertEquals("https://collector.example.com/", directReferer.get());
+    }
+
+    @Test
+    public void proxyUrlsOrdersCandidatesAndMarkActiveBasePersistsSelection() {
+        store.put(Server.K_URL, "https://wan.example.com");
+        store.put(Server.K_ALT, "http://192.168.1.9:3000");
+        store.put(Server.K_ACTIVE_BASE, "http://192.168.1.9:3000");
+
+        List<String> urls = Server.proxyUrls("https://cdn.example.com/v.m3u8");
+        assertEquals(2, urls.size());
+        assertTrue(urls.get(0).startsWith("http://192.168.1.9:3000/api/proxy?url="));
+        assertTrue(urls.get(1).startsWith("https://wan.example.com/api/proxy?url="));
+
+        Server.markActiveBase("https://wan.example.com/");
+        assertEquals("https://wan.example.com", store.get(Server.K_ACTIVE_BASE, ""));
+
+        // Unconfigured base must be ignored
+        Server.markActiveBase("https://evil.example.com");
+        assertEquals("https://wan.example.com", store.get(Server.K_ACTIVE_BASE, ""));
+    }
+
+    @Test
+    public void syncSourcesSupportsEtag304AndStaleAfterMinutesCache() throws Exception {
+        String publishedJson = "{\n"
+                + "  \"version\": \"2.0\",\n"
+                + "  \"staleAfterMinutes\": 30,\n"
+                + "  \"sources\": [\n"
+                + "    {\"key\": \"main_src\", \"name\": \"主站\", \"url\": \"https://main.example.com/api.php/provide/vod\"}\n"
+                + "  ]\n"
+                + "}";
+        AtomicInteger listHits = new AtomicInteger();
+        AtomicReference<String> lastIfNoneMatch = new AtomicReference<>();
+
+        MockHttpServer server = startServer(false, req -> {
+            if ("/tv-sources.json".equals(req.path)) {
+                int hit = listHits.incrementAndGet();
+                lastIfNoneMatch.set(req.headers.get("if-none-match"));
+                if ("\"etag-v1\"".equals(req.headers.get("if-none-match"))) {
+                    return MockResponse.text(304, "");
+                }
+                return MockResponse.text(200, publishedJson).header("ETag", "\"etag-v1\"");
+            }
+            return MockResponse.text(404, "not-found");
+        });
+
+        String listUrl = server.baseUrl() + "/tv-sources.json";
+        Server.setSourcesUrls(listUrl);
+
+        // 1. Initial sync fetches 200 and stores ETag + staleAfterMinutes.
+        Server.Sync first = Server.syncSources(true);
+        assertTrue(first.ok);
+        assertFalse(first.notModified);
+        assertEquals(1, listHits.get());
+        assertEquals(1, first.sources.size());
+        assertEquals("main_src", first.sources.get(0).key);
+        PrefsHelperSimulateSave(store, first.sources, first.liveList);
+
+        // 2. Non-forced sync inside staleAfterMinutes skips network cleanly.
+        Server.Sync staleSkip = Server.syncSources(false);
+        assertTrue(staleSkip.ok);
+        assertTrue(staleSkip.notModified);
+        assertEquals(1, listHits.get());
+        assertEquals(1, staleSkip.sources.size());
+
+        // 3. Forced sync sends If-None-Match and handles 304 Not Modified without failing.
+        Server.Sync conditional = Server.syncSources(true);
+        assertTrue(conditional.ok);
+        assertTrue(conditional.notModified);
+        assertEquals("\"etag-v1\"", lastIfNoneMatch.get());
+        assertEquals(2, listHits.get());
+        assertEquals("main_src", conditional.sources.get(0).key);
+    }
+
+    private static void PrefsHelperSimulateSave(Server.Store s, List<Sources.Source> sources, List<LiveSources.LiveSource> live) {
+        s.put(Server.K_REMOTE, Sources.encode(sources));
+        s.put(Server.K_LIVE_REMOTE, LiveSources.encode(live));
+    }
+
+    @Test
     public void readBytesThrowsWhenExceeding16MbAndAcceptsExactLimit() throws IOException {
         int limit = 16 * 1024 * 1024;
 

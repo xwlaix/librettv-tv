@@ -49,8 +49,8 @@ public final class DoubanApi {
     }
 
     /**
-     * Loads a page of subjects for {@code tab}, trying a direct connection first and falling back
-     * to the configured NAS proxy when direct access fails or yields no results.
+     * Loads a page of subjects for {@code tab}, preferring the instance's {@code /api/douban}
+     * endpoint when proxying, then falling back to direct Douban access and {@link Server#fetch}.
      */
     public static List<Item> fetch(Tab tab, int pageStart, int pageLimit) {
         if (tab == null) {
@@ -58,6 +58,25 @@ public final class DoubanApi {
         }
         int safeStart = Math.max(0, pageStart);
         int safeLimit = pageLimit > 0 ? pageLimit : 20;
+
+        if (Server.viaProxy() && Server.loggedIn()) {
+            try {
+                String instancePath = "/api/douban"
+                        + "?type=" + URLEncoder.encode(tab.type, "UTF-8")
+                        + "&tag=" + URLEncoder.encode(tab.tag, "UTF-8")
+                        + "&pageStart=" + safeStart
+                        + "&pageSize=" + safeLimit;
+                Server.Resp instResp = Server.get(instancePath);
+                if (instResp.ok()) {
+                    List<Item> instItems = parseSubjects(instResp.body);
+                    if (!instItems.isEmpty()) {
+                        return instItems;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
         String url;
         try {
             url = BASE_URL
@@ -84,7 +103,7 @@ public final class DoubanApi {
         return items;
     }
 
-    /** Parses the {@code subjects} array from a Douban search_subjects JSON payload. */
+    /** Parses either raw Douban {@code subjects} or LibreTV {@code /api/douban} {@code items}. */
     public static List<Item> parseSubjects(String json) {
         List<Item> out = new ArrayList<>();
         if (json == null || json.trim().isEmpty()) {
@@ -93,6 +112,9 @@ public final class DoubanApi {
         try {
             JSONObject obj = new JSONObject(json);
             JSONArray subjects = obj.optJSONArray("subjects");
+            if (subjects == null) {
+                subjects = obj.optJSONArray("items");
+            }
             if (subjects == null) {
                 return out;
             }
@@ -105,9 +127,15 @@ public final class DoubanApi {
                 item.id = optStr(it, "id");
                 item.title = optStr(it, "title");
                 item.rate = optStr(it, "rate");
+                if (item.rate.isEmpty()) {
+                    item.rate = optStr(it, "rating");
+                }
                 item.cover = optStr(it, "cover");
                 item.episodesInfo = optStr(it, "episodes_info");
-                item.isNew = it.optBoolean("is_new", false);
+                if (item.episodesInfo.isEmpty()) {
+                    item.episodesInfo = optStr(it, "episodesInfo");
+                }
+                item.isNew = it.optBoolean("is_new", it.optBoolean("isNew", false));
                 if (!item.title.trim().isEmpty()) {
                     out.add(item);
                 }

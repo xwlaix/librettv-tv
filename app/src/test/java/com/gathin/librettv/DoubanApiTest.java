@@ -2,6 +2,8 @@ package com.gathin.librettv;
 
 import org.junit.Test;
 
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
@@ -70,5 +72,29 @@ public class DoubanApiTest {
         assertTrue(DoubanApi.parseSubjects("{invalid-json").isEmpty());
         assertTrue(DoubanApi.parseSubjects("[]").isEmpty());
         assertTrue(DoubanApi.parseSubjects("{\"other\":[]}").isEmpty());
+    }
+
+    @Test
+    public void parseSubjectsSupportsInstanceApiDoubanItemsSchema() {
+        String json = "{\n"
+                + "  \"items\": [\n"
+                + "    {\"id\": \"1292052\", \"title\": \"肖申克的救赎\", \"cover\": \"https://img.example.com/shaw.jpg\", \"rating\": \"9.7\", \"isTv\": false},\n"
+                + "    {\"id\": \"35465232\", \"title\": \"漫长的季节\", \"cover\": \"https://img.example.com/season.jpg\", \"rating\": \"9.4\", \"episodesInfo\": \"全12集\", \"isNew\": true}\n"
+                + "  ]\n"
+                + "}";
+        List<DoubanApi.Item> items = DoubanApi.parseSubjects(json);
+        assertEquals(2, items.size());
+        assertEquals("肖申克的救赎", items.get(0).title);
+        assertEquals("9.7", items.get(0).rate);
+        assertEquals("全12集", items.get(1).episodesInfo);
+        assertTrue(items.get(1).isNew);
+    }
+
+    @Test
+    public void decodeGbkAndUtf8SupportCheck() {
+        // Quick sanity check that GBK charset is available for LiveSources fallback in the same JVM.
+        Charset gbk = Charset.forName("GBK");
+        assertEquals("中文", new String("中文".getBytes(gbk), gbk));
+        assertEquals("UTF-8", StandardCharsets.UTF_8.name());
     }
 }

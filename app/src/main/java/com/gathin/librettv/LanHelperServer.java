@@ -17,7 +17,10 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Locale;
@@ -65,6 +68,7 @@ public final class LanHelperServer {
     private ExecutorService workerPool;
     private int boundPort;
     private String cachedUrl = "";
+    private String sessionToken = "";
 
     public LanHelperServer(Callback callback) {
         this(callback, new Defaults());
@@ -104,13 +108,18 @@ public final class LanHelperServer {
         this.serverSocket = ss;
         this.workerPool = pool;
         this.boundPort = ss.getLocalPort();
-        this.cachedUrl = "http://" + findLanIpv4() + ":" + this.boundPort;
+        this.sessionToken = generateToken();
+        this.cachedUrl = "http://" + findLanIpv4() + ":" + this.boundPort + "/?t=" + this.sessionToken;
         this.running = true;
 
         Thread acceptThread = new Thread(() -> acceptLoop(ss, pool), "ltv-lan-helper");
         acceptThread.setDaemon(true);
         acceptThread.start();
         return this.cachedUrl;
+    }
+
+    public synchronized String token() {
+        return sessionToken;
     }
 
     public synchronized String url() {
@@ -127,10 +136,21 @@ public final class LanHelperServer {
         serverSocket = null;
         boundPort = 0;
         cachedUrl = "";
+        sessionToken = "";
         if (workerPool != null) {
             workerPool.shutdownNow();
             workerPool = null;
         }
+    }
+
+    private static String generateToken() {
+        byte[] bytes = new byte[16];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        }
+        return sb.toString();
     }
 
     private static ServerSocket bindPreferredOrRandom(int preferredPort) throws IOException {
@@ -205,7 +225,9 @@ public final class LanHelperServer {
                 return;
             }
             String method = reqLine[0].toUpperCase(Locale.ROOT);
-            String path = stripQuery(reqLine[1]);
+            String rawTarget = reqLine[1];
+            String path = stripQuery(rawTarget);
+            String queryToken = extractQueryParam(rawTarget, "t");
 
             Map<String, String> headers = parseHeaders(lines);
             int contentLength = 0;
@@ -230,7 +252,7 @@ public final class LanHelperServer {
             }
 
             byte[] bodyBytes = contentLength > 0 ? readExact(in, contentLength) : new byte[0];
-            route(method, path, bodyBytes, out);
+            route(method, path, queryToken, headers, bodyBytes, out);
         } catch (HeaderTooLargeException e) {
             // Best-effort error response is omitted if stream is already dirty/closed.
         } catch (SocketTimeoutException | EOFException ignored) {
@@ -240,21 +262,81 @@ public final class LanHelperServer {
         }
     }
 
-    private void route(String method, String path, byte[] bodyBytes, OutputStream out) throws IOException {
+    private synchronized boolean isValidToken(String candidate) {
+        if (sessionToken == null || sessionToken.isEmpty() || candidate == null || candidate.isEmpty()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                sessionToken.getBytes(StandardCharsets.UTF_8),
+                candidate.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void route(String method, String path, String queryToken, Map<String, String> headers,
+                       byte[] bodyBytes, OutputStream out) throws IOException {
         if ("GET".equals(method) && "/".equals(path)) {
+            if (!isValidToken(queryToken)) {
+                byte[] denied = buildForbiddenHtml().getBytes(StandardCharsets.UTF_8);
+                sendResponse(out, 403, "Forbidden", "text/html; charset=utf-8", denied);
+                return;
+            }
             byte[] html = buildHtmlPage().getBytes(StandardCharsets.UTF_8);
             sendResponse(out, 200, "OK", "text/html; charset=utf-8", html);
             return;
         }
+        String reqToken = headers != null ? headers.get("x-helper-token") : null;
+        if (reqToken == null || reqToken.isEmpty()) {
+            reqToken = queryToken;
+        }
         if ("POST".equals(method) && "/api/search".equals(path)) {
+            if (!isValidToken(reqToken)) {
+                sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"unauthorized\"}");
+                return;
+            }
             handleSearch(bodyBytes, out);
             return;
         }
         if ("POST".equals(method) && "/api/config".equals(path)) {
+            if (!isValidToken(reqToken)) {
+                sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"unauthorized\"}");
+                return;
+            }
             handleConfig(bodyBytes, out);
             return;
         }
         sendJson(out, 404, "Not Found", "{\"ok\":false,\"error\":\"not found\"}");
+    }
+
+    private static String extractQueryParam(String target, String key) {
+        int q = target.indexOf('?');
+        if (q < 0) {
+            return "";
+        }
+        int hash = target.indexOf('#', q);
+        String query = hash >= 0 ? target.substring(q + 1, hash) : target.substring(q + 1);
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String k = pair.substring(0, eq);
+            if (key.equals(k)) {
+                try {
+                    return URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                } catch (Exception e) {
+                    return pair.substring(eq + 1);
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String buildForbiddenHtml() {
+        return "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<title>访问受限</title></head>"
+                + "<body style=\"background:#0d1117;color:#f0f6fc;font-family:sans-serif;padding:24px\">"
+                + "<h2>访问被拒绝</h2><p>请使用手机重新扫描电视屏幕上的最新二维码。</p>"
+                + "</body></html>";
     }
 
     private void handleSearch(byte[] bodyBytes, OutputStream out) throws IOException {
@@ -523,6 +605,7 @@ public final class LanHelperServer {
                 + "</section>\n"
                 + "</div>\n"
                 + "<script>\n"
+                + "var HELPER_TOKEN = " + JSONObject.quote(token()) + ";\n"
                 + "function setMsg(el, text, ok) {\n"
                 + "  el.textContent = text;\n"
                 + "  el.className = 'msg ' + (ok ? 'ok' : 'err');\n"
@@ -537,7 +620,7 @@ public final class LanHelperServer {
                 + "  try {\n"
                 + "    var res = await fetch('/api/search', {\n"
                 + "      method: 'POST',\n"
-                + "      headers: {'Content-Type': 'application/json'},\n"
+                + "      headers: {'Content-Type': 'application/json', 'X-Helper-Token': HELPER_TOKEN},\n"
                 + "      body: JSON.stringify({q: q})\n"
                 + "    });\n"
                 + "    var data = await res.json().catch(function(){ return {}; });\n"
@@ -567,7 +650,7 @@ public final class LanHelperServer {
                 + "  try {\n"
                 + "    var res = await fetch('/api/config', {\n"
                 + "      method: 'POST',\n"
-                + "      headers: {'Content-Type': 'application/json'},\n"
+                + "      headers: {'Content-Type': 'application/json', 'X-Helper-Token': HELPER_TOKEN},\n"
                 + "      body: JSON.stringify(payload)\n"
                 + "    });\n"
                 + "    var data = await res.json().catch(function(){ return {}; });\n"

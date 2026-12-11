@@ -103,10 +103,11 @@ final class InstanceDialogs {
         final CheckBox trust = check(activity, box, "信任实例证书（实例用自签证书时打开）", Server.trustCert());
 
         sectionHeader(activity, box, "实例地址与自定义直播源", true);
-        final EditText lists = field(activity, box, "源清单地址（逗号分隔，按顺序尝试）", Server.sourcesUrlsRaw(), false, false);
+        final EditText lists = field(activity, box, "源清单地址（推荐「局域网二合一,公网主清单」，英文逗号分隔）", Server.sourcesUrlsRaw(), false, false);
         final EditText url = field(activity, box, "实例外网地址（代理与登录用）", Server.url(), false, false);
         final EditText alt = field(activity, box, "实例局域网地址（填了就优先走它）", Server.altUrl(), false, false);
-        final EditText pwd = field(activity, box, "访问密码（可留空，保存后需要时会再问）", Server.password(), true, false);
+        final EditText pwd = field(activity, box, "访问密码（留空保持当前密码）", "", true, false);
+        pwd.setHint(!Server.password().isEmpty() ? "已保存密码，留空保持不变" : "输入访问密码（可留空）");
         final EditText liveUrls = field(activity, box, "自定义 M3U 直播源（逗号或换行分隔，支持 名称,URL）",
                 Server.customLiveUrlsRaw(), false, true);
 
@@ -132,7 +133,7 @@ final class InstanceDialogs {
                     Prefs.loadLiveSources(activity);
                     host.onSourcesCacheReapplied();
                     String p = pwd.getText().toString();
-                    if (!p.isEmpty() && !p.equals(Server.password())) {
+                    if (!p.isEmpty()) {
                         AppExecutors.network().execute(() -> {
                             final boolean ok = Server.login(p);
                             AppExecutors.postMain(() -> {

@@ -35,14 +35,69 @@ public final class Sources {
         public final String detail;
         /** True when the entry came from a LibreTV instance. */
         public final boolean remote;
+        /** Normalized quality label (e.g. "4K", "1080P", "720P"), or empty when unspecified. */
+        public final String qualityLabel;
+        /** Numeric quality score used for sorting (higher is better, 0 when unspecified). */
+        public final int qualityRank;
+        /** Consecutive health failure count as reported by the instance. */
+        public final int failStreak;
+        /** Primary collector key or name when this entry is a mirror, else empty. */
+        public final String mirrorOf;
 
         Source(String key, String name, String api, boolean adult, String detail, boolean remote) {
+            this(key, name, api, adult, detail, remote, "", 0, 0, "");
+        }
+
+        Source(String key, String name, String api, boolean adult, String detail, boolean remote,
+               String qualityLabel, int qualityRank, int failStreak, String mirrorOf) {
             this.key = key;
             this.name = name;
             this.api = api;
             this.adult = adult;
             this.detail = detail == null ? "" : detail;
             this.remote = remote;
+            this.qualityLabel = qualityLabel == null ? "" : qualityLabel;
+            this.qualityRank = qualityRank;
+            this.failStreak = Math.max(0, failStreak);
+            this.mirrorOf = mirrorOf == null ? "" : mirrorOf;
+        }
+
+        public boolean isUnhealthy() {
+            return failStreak >= 3;
+        }
+
+        public boolean isMirror() {
+            return !mirrorOf.isEmpty();
+        }
+
+        /** Returns the API root normalized for {@code /api/search} and {@code /api/detail}. */
+        public String vodBase() {
+            if (api.toLowerCase(java.util.Locale.ROOT).contains("/api.php/provide/vod")) {
+                String base = api;
+                int q = base.indexOf('?');
+                if (q >= 0) {
+                    StringBuilder kept = new StringBuilder();
+                    for (String param : base.substring(q + 1).split("&")) {
+                        if (param.isEmpty() || param.startsWith("ac=")) {
+                            continue;
+                        }
+                        if (kept.length() > 0) {
+                            kept.append('&');
+                        }
+                        kept.append(param);
+                    }
+                    base = base.substring(0, q) + (kept.length() > 0 ? "?" + kept : "");
+                }
+                while (base.endsWith("/")) {
+                    base = base.substring(0, base.length() - 1);
+                }
+                return base;
+            }
+            String trimmed = api;
+            while (trimmed.endsWith("/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            return trimmed + "/api.php/provide/vod";
         }
 
         /** Scheme and host of the collector, used as the Referer when playing its streams. */
@@ -108,15 +163,32 @@ public final class Sources {
 
     /** Publishes unmodifiable snapshots of the active collector lists. */
     private static void publish(List<Source> sourceList) {
-        List<Source> all = new ArrayList<>(sourceList.size());
+        List<Source> all = new ArrayList<>(sourceList);
+        boolean hasMeta = false;
+        for (Source s : all) {
+            if (s.failStreak > 0 || s.qualityRank > 0) {
+                hasMeta = true;
+                break;
+            }
+        }
+        if (hasMeta) {
+            java.util.Comparator<Source> order = (a, b) -> {
+                int unhealthyCmp = Boolean.compare(a.isUnhealthy(), b.isUnhealthy());
+                if (unhealthyCmp != 0) {
+                    return unhealthyCmp;
+                }
+                return Integer.compare(b.qualityRank, a.qualityRank);
+            };
+            Collections.sort(all, order);
+        }
         List<Source> normal = new ArrayList<>();
         List<Source> adult = new ArrayList<>();
-        for (Source s : sourceList) {
-            put(s, all, normal, adult);
+        for (Source s : all) {
+            (s.adult ? adult : normal).add(s);
         }
-        ALL = Collections.unmodifiableList(new ArrayList<>(all));
-        NORMAL = Collections.unmodifiableList(new ArrayList<>(normal));
-        ADULT = Collections.unmodifiableList(new ArrayList<>(adult));
+        ALL = Collections.unmodifiableList(all);
+        NORMAL = Collections.unmodifiableList(normal);
+        ADULT = Collections.unmodifiableList(adult);
     }
 
     static {
@@ -205,12 +277,16 @@ public final class Sources {
         return BUILTIN.size();
     }
 
-    /** The entries of a LibreTV source array: {@code [{name, url, detail?, isAdult?}]}. */
+    /**
+     * The entries of a LibreTV source array: {@code [{key|id?, name, url, detail?, isAdult?,
+     * quality?, health?, mirrorOf?}]}.
+     */
     public static List<Source> parse(JSONArray arr) {
         List<Source> out = new ArrayList<>();
         if (arr == null) {
             return out;
         }
+        java.util.Set<String> usedKeys = new java.util.HashSet<>();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) {
@@ -220,14 +296,177 @@ public final class Sources {
             if (!url.startsWith("http://") && !url.startsWith("https://")) {
                 continue;
             }
-            String name = o.optString("name").trim();
-            if (name.isEmpty()) {
-                name = hostOf(url);
+            String rawName = o.optString("name").trim();
+            String name = rawName.isEmpty() ? hostOf(url) : rawName;
+            String explicitKey = optClean(o, "key");
+            if (explicitKey.isEmpty()) {
+                explicitKey = optClean(o, "id");
             }
-            out.add(new Source(keyOf(url), name, url, o.optBoolean("isAdult", false),
-                    o.optString("detail").trim(), true));
+            String stableKey = explicitKey;
+            if (stableKey.isEmpty() && !rawName.isEmpty()) {
+                String candidate = nameKeyOf(rawName);
+                if (!usedKeys.contains(candidate)) {
+                    stableKey = candidate;
+                }
+            }
+            if (stableKey.isEmpty()) {
+                stableKey = keyOf(url);
+            }
+            usedKeys.add(stableKey);
+
+            QualityInfo q = parseQuality(o);
+            int failStreak = parseFailStreak(o);
+            String mirrorOf = optClean(o, "mirrorOf");
+            if (mirrorOf.isEmpty()) {
+                mirrorOf = optClean(o, "mirror_of");
+            }
+            out.add(new Source(stableKey, name, url, o.optBoolean("isAdult", false),
+                    o.optString("detail").trim(), true, q.label, q.rank, failStreak, mirrorOf));
         }
         return out;
+    }
+
+    private static final class QualityInfo {
+        final String label;
+        final int rank;
+
+        QualityInfo(String label, int rank) {
+            this.label = label;
+            this.rank = rank;
+        }
+    }
+
+    private static String optClean(JSONObject o, String key) {
+        if (o == null || o.isNull(key)) {
+            return "";
+        }
+        return o.optString(key, "").trim();
+    }
+
+    private static QualityInfo parseQuality(JSONObject o) {
+        String cachedLabel = optClean(o, "qualityLabel");
+        int cachedRank = o.optInt("qualityRank", 0);
+        if (!cachedLabel.isEmpty() || cachedRank > 0) {
+            return new QualityInfo(cachedLabel, cachedRank);
+        }
+        Object raw = o.has("quality") && !o.isNull("quality") ? o.opt("quality") : null;
+        if (raw == null) {
+            return new QualityInfo("", 0);
+        }
+        if (raw instanceof Number) {
+            int rank = (int) Math.round(((Number) raw).doubleValue());
+            return new QualityInfo(rank > 0 ? String.valueOf(rank) : "", Math.max(0, rank));
+        }
+        if (raw instanceof JSONObject) {
+            JSONObject qObj = (JSONObject) raw;
+            String label = optClean(qObj, "label");
+            if (label.isEmpty()) {
+                label = optClean(qObj, "tier");
+            }
+            if (label.isEmpty()) {
+                label = optClean(qObj, "resolution");
+            }
+            if (label.isEmpty()) {
+                label = optClean(qObj, "landscape");
+            }
+            if (label.isEmpty()) {
+                label = optClean(qObj, "name");
+            }
+            int score = qObj.has("score") ? qObj.optInt("score", 0) : qObj.optInt("rank", 0);
+            QualityInfo normalized = labelFromResolution(label);
+            if (score <= 0) {
+                return normalized;
+            }
+            return new QualityInfo(normalized.label.isEmpty() ? label : normalized.label, score);
+        }
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty()) {
+            return new QualityInfo("", 0);
+        }
+        return labelFromResolution(text);
+    }
+
+    private static final java.util.regex.Pattern RES_PATTERN =
+            java.util.regex.Pattern.compile("(\\d{3,4})\\s*[xX×]\\s*(\\d{3,4})");
+
+    private static QualityInfo labelFromResolution(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return new QualityInfo("", 0);
+        }
+        java.util.regex.Matcher m = RES_PATTERN.matcher(raw);
+        if (m.find()) {
+            int h = 0;
+            try {
+                h = Integer.parseInt(m.group(2));
+            } catch (NumberFormatException ignored) {
+            }
+            if (h >= 2160) {
+                return new QualityInfo("4K", 400);
+            }
+            if (h >= 1080) {
+                return new QualityInfo("1080P", 300);
+            }
+            if (h >= 720) {
+                return new QualityInfo("720P", 200);
+            }
+            if (h > 0) {
+                return new QualityInfo(h + "P", 100);
+            }
+        }
+        return qualityFromString(raw);
+    }
+
+    private static QualityInfo qualityFromString(String raw) {
+        String lower = raw.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("4k") || lower.contains("2160")) {
+            return new QualityInfo("4K", 400);
+        }
+        if (lower.contains("1080") || "fhd".equals(lower) || lower.contains("蓝光")) {
+            return new QualityInfo("1080P", 300);
+        }
+        if (lower.contains("720") || "hd".equals(lower) || lower.contains("超清") || lower.contains("高清")) {
+            return new QualityInfo("720P", 200);
+        }
+        if ("sd".equals(lower) || lower.contains("标清") || "low".equals(lower)) {
+            return new QualityInfo("标清", 100);
+        }
+        if ("s".equals(lower) || "high".equals(lower)) {
+            return new QualityInfo(raw.toUpperCase(java.util.Locale.ROOT), 400);
+        }
+        if ("a".equals(lower)) {
+            return new QualityInfo("A", 300);
+        }
+        if ("b".equals(lower) || "medium".equals(lower)) {
+            return new QualityInfo("B", 200);
+        }
+        if ("c".equals(lower)) {
+            return new QualityInfo("C", 100);
+        }
+        try {
+            int numeric = (int) Math.round(Double.parseDouble(raw));
+            return new QualityInfo(numeric > 0 ? String.valueOf(numeric) : raw, Math.max(0, numeric));
+        } catch (NumberFormatException ignored) {
+            return new QualityInfo(raw, 0);
+        }
+    }
+
+    private static int parseFailStreak(JSONObject o) {
+        JSONObject health = o.optJSONObject("health");
+        if (health != null) {
+            if (health.has("failStreak")) {
+                return Math.max(0, health.optInt("failStreak", 0));
+            }
+            if (health.has("fail_streak")) {
+                return Math.max(0, health.optInt("fail_streak", 0));
+            }
+        }
+        if (o.has("failStreak")) {
+            return Math.max(0, o.optInt("failStreak", 0));
+        }
+        if (o.has("fail_streak")) {
+            return Math.max(0, o.optInt("fail_streak", 0));
+        }
+        return 0;
     }
 
     /**
@@ -249,10 +488,11 @@ public final class Sources {
                 if (o == null || (o.has("enabled") && !o.optBoolean("enabled", true))) {
                     continue;
                 }
-                plain.put(new JSONObject()
-                        .put("name", o.optString("name"))
-                        .put("url", o.has("baseUrl") ? o.optString("baseUrl") : o.optString("url"))
-                        .put("isAdult", o.optBoolean("isAdult", false)));
+                JSONObject copy = new JSONObject(o.toString());
+                if (o.has("baseUrl") && !o.has("url")) {
+                    copy.put("url", o.optString("baseUrl"));
+                }
+                plain.put(copy);
             }
             return parse(plain);
         }
@@ -288,8 +528,15 @@ public final class Sources {
             }
             boolean cms = type == 1 || (type == -1 || type == 0 || type == 4) && CMS_API.matcher(api).find();
             if (cms) {
-                plain.put(new JSONObject().put("name", site.optString("name")).put("url", api)
-                        .put("isAdult", site.optBoolean("isAdult", false)));
+                JSONObject entry = new JSONObject()
+                        .put("name", site.optString("name"))
+                        .put("url", api)
+                        .put("isAdult", site.optBoolean("isAdult", false));
+                String siteKey = optClean(site, "key");
+                if (!siteKey.isEmpty()) {
+                    entry.put("key", siteKey);
+                }
+                plain.put(entry);
             }
         }
         return parse(plain);
@@ -395,6 +642,9 @@ public final class Sources {
         for (Source s : list) {
             JSONObject o = new JSONObject();
             try {
+                if (s.key != null && !s.key.isEmpty()) {
+                    o.put("key", s.key);
+                }
                 o.put("name", s.name);
                 o.put("url", s.api);
                 if (!s.detail.isEmpty()) {
@@ -402,6 +652,18 @@ public final class Sources {
                 }
                 if (s.adult) {
                     o.put("isAdult", true);
+                }
+                if (!s.qualityLabel.isEmpty()) {
+                    o.put("qualityLabel", s.qualityLabel);
+                }
+                if (s.qualityRank > 0) {
+                    o.put("qualityRank", s.qualityRank);
+                }
+                if (s.failStreak > 0) {
+                    o.put("failStreak", s.failStreak);
+                }
+                if (!s.mirrorOf.isEmpty()) {
+                    o.put("mirrorOf", s.mirrorOf);
                 }
                 arr.put(o);
             } catch (Exception ignored) {
@@ -422,18 +684,32 @@ public final class Sources {
         }
     }
 
+    /** Derives the fallback URL hash key for migrating pre-stable-key preferences. */
+    public static String urlKeyOf(String url) {
+        return url == null ? "" : keyOf(url);
+    }
+
+    /** Stable key derived from collector display name so domain/mirror swaps keep user toggles. */
+    private static String nameKeyOf(String name) {
+        return hashKey("n_", name.trim().toLowerCase(java.util.Locale.ROOT));
+    }
+
     /** A key that stays the same across syncs, so switches and caches follow the collector. */
     private static String keyOf(String url) {
+        return hashKey("r_", url.trim().toLowerCase(java.util.Locale.ROOT));
+    }
+
+    private static String hashKey(String prefix, String norm) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(url.trim().toLowerCase().getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder("r_");
+            byte[] digest = md.digest(norm.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(prefix);
             for (int i = 0; i < 5; i++) {
                 sb.append(String.format("%02x", digest[i]));
             }
             return sb.toString();
         } catch (Exception e) {
-            return "r_" + Integer.toHexString(url.hashCode());
+            return prefix + Integer.toHexString(norm.hashCode());
         }
     }
 

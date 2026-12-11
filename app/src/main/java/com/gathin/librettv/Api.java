@@ -5,9 +5,13 @@ import org.json.JSONObject;
 
 import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -34,6 +38,9 @@ public final class Api {
         public String playFrom = "";
         public String sourceKey = "";
         public String sourceName = "";
+        public String sourceUrl = "";
+        public String director = "";
+        public String actor = "";
         /** The collector's own category of this title, e.g. 电影 / 动作片. */
         public String typeName = "";
         public int typeId = 0;
@@ -75,6 +82,9 @@ public final class Api {
                 o.put("playFrom", nonNull(m.playFrom));
                 o.put("sourceKey", nonNull(m.sourceKey));
                 o.put("sourceName", nonNull(m.sourceName));
+                o.put("sourceUrl", nonNull(m.sourceUrl));
+                o.put("director", nonNull(m.director));
+                o.put("actor", nonNull(m.actor));
                 arr.put(o);
             }
             return arr.length() == 0 ? "" : arr.toString();
@@ -109,6 +119,9 @@ public final class Api {
                 m.playFrom = optStr(o, "playFrom");
                 m.sourceKey = optStr(o, "sourceKey");
                 m.sourceName = optStr(o, "sourceName");
+                m.sourceUrl = optStr(o, "sourceUrl");
+                m.director = optStr(o, "director");
+                m.actor = optStr(o, "actor");
                 out.add(m);
             }
         } catch (Exception ignored) {
@@ -312,11 +325,329 @@ public final class Api {
         }
     }
 
+    /** Result of a single-roundtrip {@code POST /api/search} instance aggregation call. */
+    public static final class AggregateResult {
+        public boolean ok;
+        public final List<Movie> items = new ArrayList<>();
+        public int failedCount;
+        public final Set<String> failedSourceKeys = new LinkedHashSet<>();
+        public final Set<String> succeededSourceKeys = new LinkedHashSet<>();
+    }
+
+    private static final int AGGREGATE_MAX_SOURCES = 50;
+
+    /**
+     * Searches all given {@code sources} via a single {@code POST /api/search} call to the
+     * LibreTV instance. Returns {@code ok = false} when the endpoint is unavailable so callers can
+     * fall back to per-source collector requests cleanly.
+     */
+    public static AggregateResult aggregateSearch(String keyword, List<Sources.Source> sources) {
+        AggregateResult out = new AggregateResult();
+        if (keyword == null || keyword.trim().isEmpty() || sources == null || sources.isEmpty()) {
+            return out;
+        }
+        try {
+            List<Sources.Source> bounded = sources.size() > AGGREGATE_MAX_SOURCES
+                    ? sources.subList(0, AGGREGATE_MAX_SOURCES)
+                    : sources;
+            JSONArray srcArr = new JSONArray();
+            boolean filterAdult = true;
+            for (Sources.Source s : bounded) {
+                if (s == null) {
+                    continue;
+                }
+                if (s.adult) {
+                    filterAdult = false;
+                }
+                srcArr.put(toSourceJson(s));
+            }
+            if (srcArr.length() == 0) {
+                return out;
+            }
+            JSONObject payload = new JSONObject();
+            payload.put("wd", keyword.trim());
+            payload.put("sources", srcArr);
+            payload.put("filterAdult", filterAdult);
+            Server.Resp r = Server.postAuthed("/api/search", payload.toString());
+            if (!r.ok()) {
+                return out;
+            }
+            return parseAggregateSearch(r.body, bounded);
+        } catch (Exception ignored) {
+            return out;
+        }
+    }
+
+    static AggregateResult parseAggregateSearch(String json, List<Sources.Source> sources) {
+        AggregateResult out = new AggregateResult();
+        if (json == null || json.trim().isEmpty()) {
+            return out;
+        }
+        try {
+            JSONObject obj = new JSONObject(json);
+            if (!obj.has("list") || obj.isNull("list")) {
+                return out;
+            }
+            JSONArray list = obj.optJSONArray("list");
+            if (list == null) {
+                return out;
+            }
+            Map<String, Sources.Source> byKey = new HashMap<>();
+            Map<String, Sources.Source> byUrl = new HashMap<>();
+            if (sources != null) {
+                for (Sources.Source s : sources) {
+                    if (s == null) {
+                        continue;
+                    }
+                    byKey.put(s.key, s);
+                    putNormalizedUrl(byUrl, s.vodBase(), s);
+                    putNormalizedUrl(byUrl, s.api, s);
+                }
+            }
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject it = list.optJSONObject(i);
+                if (it == null) {
+                    continue;
+                }
+                String title = firstNonEmpty(it, "name", "vod_name");
+                if (title.isEmpty()) {
+                    continue;
+                }
+                String rawSourceKey = optStr(it, "sourceKey");
+                String rawSourceUrl = optStr(it, "sourceUrl");
+                String rawSourceName = optStr(it, "sourceName");
+                Sources.Source matched = resolveAggregateSource(rawSourceKey, rawSourceUrl, sources, byKey, byUrl);
+
+                Movie m = new Movie();
+                m.id = firstNonEmpty(it, "vodId", "vod_id");
+                m.name = title;
+                m.pic = firstNonEmpty(it, "pic", "vod_pic");
+                m.typeName = firstNonEmpty(it, "typeName", "type_name");
+                m.type = m.typeName;
+                m.year = firstNonEmpty(it, "year", "vod_year");
+                m.area = firstNonEmpty(it, "area", "vod_area");
+                m.remarks = firstNonEmpty(it, "remarks", "vod_remarks");
+                m.content = firstNonEmpty(it, "desc", "vod_content");
+                m.director = optStr(it, "director");
+                m.actor = optStr(it, "actor");
+                m.sourceKey = matched != null
+                        ? matched.key
+                        : (!rawSourceKey.isEmpty() ? rawSourceKey : Sources.urlKeyOf(rawSourceUrl));
+                m.sourceName = !rawSourceName.isEmpty()
+                        ? rawSourceName
+                        : (matched != null ? matched.name : "");
+                m.sourceUrl = !rawSourceUrl.isEmpty()
+                        ? rawSourceUrl
+                        : (matched != null ? matched.vodBase() : "");
+                out.items.add(m);
+                if (!m.sourceKey.isEmpty()) {
+                    out.succeededSourceKeys.add(m.sourceKey);
+                }
+            }
+            JSONArray failures = obj.optJSONArray("failures");
+            if (failures != null) {
+                for (int i = 0; i < failures.length(); i++) {
+                    JSONObject f = failures.optJSONObject(i);
+                    if (f == null) {
+                        continue;
+                    }
+                    out.failedCount++;
+                    String fk = optStr(f, "sourceKey");
+                    if (!fk.isEmpty()) {
+                        Sources.Source matched = resolveAggregateSource(fk, "", sources, byKey, byUrl);
+                        out.failedSourceKeys.add(matched != null ? matched.key : fk);
+                    }
+                }
+            }
+            out.ok = true;
+        } catch (Exception ignored) {
+            return new AggregateResult();
+        }
+        return out;
+    }
+
+    private static Sources.Source resolveAggregateSource(String rawKey, String rawUrl,
+                                                         List<Sources.Source> sources,
+                                                         Map<String, Sources.Source> byKey,
+                                                         Map<String, Sources.Source> byUrl) {
+        if (rawKey != null && !rawKey.isEmpty()) {
+            Sources.Source hit = byKey.get(rawKey);
+            if (hit != null) {
+                return hit;
+            }
+            if (rawKey.startsWith("env_") && sources != null) {
+                int idx = num(rawKey.substring(4), -1);
+                if (idx >= 0 && idx < sources.size()) {
+                    return sources.get(idx);
+                }
+            }
+        }
+        if (rawUrl != null && !rawUrl.isEmpty()) {
+            return byUrl.get(normalizeUrlKey(rawUrl));
+        }
+        return null;
+    }
+
+    private static void putNormalizedUrl(Map<String, Sources.Source> map, String url, Sources.Source s) {
+        String norm = normalizeUrlKey(url);
+        if (!norm.isEmpty() && !map.containsKey(norm)) {
+            map.put(norm, s);
+        }
+    }
+
+    private static String normalizeUrlKey(String url) {
+        if (url == null) {
+            return "";
+        }
+        String u = url.trim().toLowerCase(Locale.ROOT);
+        while (u.endsWith("/")) {
+            u = u.substring(0, u.length() - 1);
+        }
+        return u;
+    }
+
+    private static String firstNonEmpty(JSONObject o, String primary, String fallback) {
+        String v = optStr(o, primary);
+        return !v.isEmpty() ? v : optStr(o, fallback);
+    }
+
+    private static JSONObject toSourceJson(Sources.Source s) throws Exception {
+        JSONObject obj = new JSONObject();
+        obj.put("key", s.key);
+        obj.put("name", s.name);
+        obj.put("url", s.vodBase());
+        if (!s.detail.isEmpty()) {
+            obj.put("detail", s.detail);
+        }
+        obj.put("isAdult", s.adult);
+        return obj;
+    }
+
+    /**
+     * Loads full details and play episodes for {@code id}, preferring the instance's
+     * {@code /api/detail} endpoint when proxying (which also enriches {@code videoInfo} and HTML
+     * fallbacks) and falling back to direct Mac CMS {@code ac=videolist}.
+     */
     public static List<Movie> detail(Sources.Source s, String id) {
+        if (s != null && id != null && !id.trim().isEmpty() && Server.viaProxy() && Server.loggedIn()) {
+            Movie inst = fetchInstanceDetail(s, id.trim());
+            if (inst != null && !inst.playUrl.isEmpty()) {
+                return Collections.singletonList(inst);
+            }
+        }
         try {
             return fetch(s, "&ids=" + URLEncoder.encode(id, "UTF-8"));
         } catch (Exception e) {
             return new ArrayList<>();
+        }
+    }
+
+    /** Queries {@code /api/detail?id=&source=} even when only {@code videoInfo} enrichment is needed. */
+    public static Movie detailInfo(Sources.Source s, String id) {
+        if (s == null || id == null || id.trim().isEmpty()) {
+            return null;
+        }
+        return fetchInstanceDetail(s, id.trim());
+    }
+
+    private static Movie fetchInstanceDetail(Sources.Source s, String id) {
+        try {
+            String path = "/api/detail?id=" + URLEncoder.encode(id, "UTF-8")
+                    + "&source=" + URLEncoder.encode(toSourceJson(s).toString(), "UTF-8");
+            Server.Resp r = Server.get(path);
+            if (!r.ok()) {
+                return null;
+            }
+            return parseInstanceDetail(r.body, s, id);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static Movie parseInstanceDetail(String json, Sources.Source s, String id) {
+        if (json == null || json.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            JSONObject obj = new JSONObject(json);
+            Movie m = new Movie();
+            m.id = id == null ? "" : id;
+            m.sourceKey = s != null ? s.key : "";
+            m.sourceName = s != null ? s.name : "";
+            m.sourceUrl = s != null ? s.vodBase() : "";
+
+            JSONObject info = obj.optJSONObject("videoInfo");
+            boolean hasInfo = false;
+            if (info != null) {
+                m.name = optStr(info, "title");
+                m.pic = optStr(info, "cover");
+                m.content = optStr(info, "desc");
+                m.typeName = optStr(info, "typeName");
+                m.type = m.typeName;
+                m.year = optStr(info, "year");
+                m.area = optStr(info, "area");
+                m.director = optStr(info, "director");
+                m.actor = optStr(info, "actor");
+                m.remarks = optStr(info, "remarks");
+                String infoUrl = optStr(info, "sourceUrl");
+                if (!infoUrl.isEmpty()) {
+                    m.sourceUrl = infoUrl;
+                }
+                if (m.sourceKey.isEmpty()) {
+                    m.sourceKey = optStr(info, "sourceKey");
+                }
+                if (m.sourceName.isEmpty()) {
+                    m.sourceName = optStr(info, "sourceName");
+                }
+                hasInfo = !m.name.isEmpty() || !m.content.isEmpty() || !m.pic.isEmpty()
+                        || !m.director.isEmpty() || !m.actor.isEmpty();
+            }
+
+            JSONArray eps = obj.optJSONArray("episodes");
+            if (eps != null && eps.length() > 0) {
+                StringBuilder playBuf = new StringBuilder();
+                int len = eps.length();
+                for (int i = 0; i < len; i++) {
+                    Object entry = eps.opt(i);
+                    String epLabel = "";
+                    String epUrl = "";
+                    if (entry instanceof String) {
+                        String raw = ((String) entry).trim();
+                        int sep = raw.indexOf('$');
+                        if (sep > 0 && raw.substring(sep + 1).startsWith("http")) {
+                            epLabel = raw.substring(0, sep).trim();
+                            epUrl = raw.substring(sep + 1).trim();
+                        } else {
+                            epUrl = raw;
+                        }
+                    } else if (entry instanceof JSONObject) {
+                        JSONObject epObj = (JSONObject) entry;
+                        epLabel = firstNonEmpty(epObj, "name", "title");
+                        epUrl = optStr(epObj, "url");
+                    }
+                    if (!epUrl.startsWith("http://") && !epUrl.startsWith("https://")) {
+                        continue;
+                    }
+                    if (epLabel.isEmpty()) {
+                        epLabel = len == 1 ? "正片" : ("第" + (i + 1) + "集");
+                    }
+                    if (playBuf.length() > 0) {
+                        playBuf.append('#');
+                    }
+                    playBuf.append(epLabel).append('$').append(epUrl);
+                }
+                if (playBuf.length() > 0) {
+                    m.playUrl = playBuf.toString();
+                    m.playFrom = !m.sourceName.isEmpty() ? m.sourceName : "默认线路";
+                }
+            }
+            if (m.playUrl.isEmpty()) {
+                m.playUrl = optStr(obj, "vod_play_url");
+                m.playFrom = optStr(obj, "vod_play_from");
+            }
+            return (!m.playUrl.isEmpty() || hasInfo) ? m : null;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -367,6 +698,9 @@ public final class Api {
                 m.playFrom = it.optString("vod_play_from");
                 m.sourceKey = s.key;
                 m.sourceName = s.name;
+                m.sourceUrl = s.vodBase();
+                m.director = it.optString("vod_director");
+                m.actor = it.optString("vod_actor");
                 m.typeId = num(it.optString("type_id"), 0);
                 m.typeName = it.optString("type_name");
                 m.parentTypeId = num(it.optString("type_id_1"), 0);

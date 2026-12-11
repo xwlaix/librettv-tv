@@ -31,6 +31,9 @@ public final class MovieExtras {
         intent.putExtra("playFrom", safe(m.playFrom));
         intent.putExtra("sourceKey", safe(m.sourceKey));
         intent.putExtra("sourceName", safe(m.sourceName));
+        intent.putExtra("sourceUrl", safe(m.sourceUrl));
+        intent.putExtra("director", safe(m.director));
+        intent.putExtra("actor", safe(m.actor));
         if (m.mirrors != null && m.mirrors.size() > 1) {
             intent.putExtra("mirrorsJson", Api.encodeMirrors(m.mirrors));
         }
@@ -88,6 +91,9 @@ public final class MovieExtras {
         m.playFrom = extra(intent, "playFrom");
         m.sourceKey = extra(intent, "sourceKey");
         m.sourceName = extra(intent, "sourceName");
+        m.sourceUrl = extra(intent, "sourceUrl");
+        m.director = extra(intent, "director");
+        m.actor = extra(intent, "actor");
         return m;
     }
 
